@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.env*
+secrets.yaml
+configuration.yaml
+.storage/
+.vscode/
+release/
+*.zip
+*.bundle
+*.png
+*.jpg
+*.jpeg

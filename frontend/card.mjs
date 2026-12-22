@@ -1,0 +1,433 @@
+import {chooseCalibration,corners,zoneFromPixels,zonePayload,transportFor,mapGuard} from './geometry.mjs';
+
+const BUILD = Object.freeze({version:'__VM_VERSION__',id:'__VM_BUILD_ID__'});
+const ALLOWED = new Set(['idle','docked']);
+const LABELS = {play:'Clean selected zones',pause:'Pause',resume:'Resume zone clean',stop:'Stop',return_to_base:'Return to dock',locate:'Locate',undo:'Undo zone',clear:'Clear zones',pan:'Pan map',draw:'Draw zones'};
+const ICONS = {play:'play',pause:'pause',resume:'play',stop:'stop',return_to_base:'home-map-marker',locate:'map-marker',undo:'undo',clear:'close',pan:'lock',draw:'lock-open-variant'};
+const FIELDS = {cleaning_mode:'Cleaning mode',fan_speed:'Suction',mop_intensity:'Water',mop_route:'Mop route'};
+const TILES = {main_brush:['Main brush left','brush'],side_brush:['Side brush left','brush-outline'],sensors:['Sensors left','radar'],filter:['Filter left','air-filter'],count:['Cleaning count','counter'],area:['Cleaned area','texture-box'],time:['Cleaning time','timer-outline']};
+const svg = (name) => document.createElementNS('http://www.w3.org/2000/svg',name);
+const available = (s) => s && !['unknown','unavailable',''].includes(s.state);
+
+const style = `
+  :host{display:block;--vm-accent:var(--primary-color,#03a9f4);--vm-border:var(--divider-color,#474747)}
+  ha-card{overflow:hidden;color:var(--primary-text-color,#eee)}
+  .map{position:relative;background:var(--card-background-color,#202020);margin:12px 12px 0}
+  svg{display:block;width:100%;height:clamp(230px,70vw,405px);touch-action:none;user-select:none;cursor:crosshair}
+  svg.pan{cursor:grab} svg.disabled{cursor:default}
+  .mapkeys{display:flex;gap:4px;position:absolute;bottom:5px;right:5px}
+  .lock{position:absolute;top:4px;right:5px}
+  .mapmessage{position:absolute;inset:35% 16px auto;text-align:center;pointer-events:none}
+  button,select{background:var(--secondary-background-color,#282828);color:inherit;border:1px solid var(--vm-border);border-radius:8px;font:inherit;min-height:37px}
+  button{cursor:pointer;padding:0 9px} button:disabled,select:disabled{opacity:.45;cursor:default}
+  button:focus-visible,select:focus-visible,svg:focus-visible{outline:2px solid var(--vm-accent);outline-offset:2px}
+  ha-icon{--mdc-icon-size:20px;vertical-align:middle}
+  .cmd,.settings,.state,.status{padding:0 12px}
+  .cmd{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 7px}
+  .transport{display:flex;gap:4px;align-items:center;min-width:133px}
+  .method{font-weight:550;white-space:nowrap;font-size:13px;margin-right:2px}
+  .tools{display:flex;gap:4px;margin-left:auto}
+  [data-action=play]:not(:disabled){border-color:var(--vm-accent);color:var(--vm-accent)}
+  .settings{display:flex;flex-wrap:wrap;gap:6px 8px}
+  label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--secondary-text-color,#bbb);flex:1;min-width:76px}
+  select{max-width:100%;padding:2px 4px;font-size:12px;color:var(--primary-text-color,#eee)}
+  .state{font-size:13px;line-height:1.4;margin-top:8px}
+  .status{font-size:12px;line-height:1.35;overflow-wrap:anywhere;color:var(--secondary-text-color,#bbb);margin:3px 0 8px;min-height:15px}
+  .status.error{color:var(--error-color,#f99)}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));border-top:1px solid var(--vm-border);padding:7px 12px 5px;gap:6px 8px}
+  .tile{min-width:0;display:flex;align-items:center;gap:5px;min-height:35px}
+  .tile-label{font-size:10px;color:var(--secondary-text-color,#bbb)}
+  .tile-value{font-size:13px;overflow-wrap:anywhere}
+  details{border-top:1px solid var(--vm-border);padding:4px 12px 8px;font-size:11px;color:var(--secondary-text-color,#bbb)}
+  summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0}
+  [hidden]{display:none!important}
+`;
+
+class VacuumManagerCard extends HTMLElement {
+  constructor(){
+    super();
+    this.attachShadow({mode:'open'});
+    this._zones=[]; this._overrides={}; this._zoom=1; this._panMode=false;
+    this._preview=''; this._stateNotice=''; this._generation=0;
+    this.shadowRoot.innerHTML=`<style>${style}</style><ha-card>
+      <div class="map">
+        <svg role="img" aria-label="Vacuum map. Drag on the map to select a cleanup zone." preserveAspectRatio="xMidYMid meet">
+          <image x="0" y="0" preserveAspectRatio="none"></image><g class="selections"></g>
+        </svg>
+        <div class="mapmessage" role="status">Waiting for map</div>
+        <button class="lock" type="button"></button>
+        <div class="mapkeys"><button type="button" data-zoom="in" aria-label="Zoom in">+</button><button type="button" data-zoom="reset" aria-label="Reset zoom">×1</button><button type="button" data-zoom="out" aria-label="Zoom out">−</button></div>
+      </div>
+      <div class="cmd"><span class="method">Zone Cleanup</span><div class="transport"></div><div class="tools"></div></div>
+      <div class="settings"></div>
+      <div class="state"></div><div class="status" aria-live="polite"></div>
+      <div class="tiles"></div>
+      <details><summary>Build &amp; zone diagnostics</summary><pre class="diagnostic"></pre></details>
+    </ha-card>`;
+    this._map=this._q('svg'); this._image=this._q('svg image'); this._overlay=this._q('.selections');
+    this._map.addEventListener('pointerdown',e=>this._pointerDown(e));
+    this._map.addEventListener('pointermove',e=>this._pointerMove(e));
+    this._map.addEventListener('pointerup',e=>this._pointerUp(e));
+    for(const name of ['pointercancel','lostpointercapture']) this._map.addEventListener(name,e=>{
+      if(this._gesture?.id===e.pointerId){this._gesture=null;this._draw();}
+    });
+    this.shadowRoot.querySelectorAll('[data-zoom]').forEach(b=>b.onclick=()=>this._changeZoom(b.dataset.zoom));
+    this._q('.lock').onclick=()=>{this._gesture=null;this._panMode=!this._panMode;this._render();};
+    this._q('.transport').onclick=e=>this._buttonClick(e);
+    this._q('.tools').onclick=e=>this._buttonClick(e);
+  }
+  _q(s){return this.shadowRoot.querySelector(s);}
+  static getStubConfig(){return {};}
+  getCardSize(){return 8;}
+  setConfig(config){
+    this._config=config; this._zones=[]; this._overrides={}; this._profile=-1; this._repeats=1;
+    this._preview=''; this._stateNotice=''; this._ownedZone=false;
+    this._render();
+  }
+  connectedCallback(){this._loadInfo();}
+  disconnectedCallback(){
+    clearTimeout(this._infoRetry);this._infoRetry=null;
+  }
+  set hass(value){this._hass=value;this._loadInfo();this._render();}
+  _loadInfo(){
+    if (!this.isConnected || !this._hass?.callWS || this._info || this._loading || this._infoRetry) return;
+    this._loading=true;
+    this._hass.callWS({type:'vacuum_manager/info'}).then(info=>{
+      this._info=info;this._infoError='';this._render();
+    }).catch(err=>{
+      this._infoError=err.message || 'Vacuum Manager is not ready.';
+      if(this.isConnected)this._infoRetry=setTimeout(()=>{this._infoRetry=null;this._loadInfo();},5000);
+      this._render();
+    }).finally(()=>{this._loading=false;});
+  }
+  get _dry(){return this._info?.settings?.preview_only!==false || this._info?.can_control!==true || this._config?.dry_run===true;}
+  get _vac(){return this._hass?.states?.[this._info?.entity];}
+  get _entity(){return this._info?.entity;}
+  _source(key){return this._info?.entities?.[key];}
+  _state(key){return this._hass?.states?.[this._source(key)];}
+  _mapState(){return this._hass?.states?.[this._info?.map_entity];}
+  _syncCalibration(){
+    const map=this._mapState();
+    const reported=available(map)?map.attributes?.calibration_points:null;
+    const local=this._info?.settings?.calibration;
+    const key=JSON.stringify([this._info?.map_entity,reported,local]);
+    if(key===this._calKey)return;
+    this._calKey=key;
+    const fit=chooseCalibration(reported,local);
+    this._toRobot=fit.toRobot;this._toMap=fit.toMap;this._calSource=fit.source;
+    this._zones=[];this._gesture=null;this._preview='';
+  }
+  _syncImage(){
+    const state=this._mapState();
+    const path=state?.attributes?.entity_picture;
+    if (!available(state)||typeof path!=='string'||!path.startsWith('/api/image_proxy/')) {
+      this._imageError='Waiting for the Home Assistant map image.';
+      this._imageKey=null; this._generation++;
+      return;
+    }
+    const stamp=state.last_changed || state.state;
+    const url=new URL(path,window.location.origin);
+    if(url.origin!==window.location.origin){this._imageError='Map source must use this Home Assistant host.';return;}
+    const key=`${path}|${stamp}`;
+    if (key===this._imageKey) return;
+    this._imageKey=key;
+    url.searchParams.set('vm_map',stamp);
+    const generation=++this._generation, img=new Image();
+    img.onload=()=>{
+      if(generation!==this._generation)return;
+      const next={w:img.naturalWidth,h:img.naturalHeight};
+      if(!next.w||!next.h){this._imageError='Map image is empty.';this._render();return;}
+      const changed=!this._size || this._size.w!==next.w || this._size.h!==next.h;
+      this._size=next; this._imageError='';
+      this._image.setAttribute('href',url.pathname+url.search);
+      this._image.setAttribute('width',next.w);this._image.setAttribute('height',next.h);
+      if(changed){this._zones=[];this._gesture=null;this._preview='';this._resetView();}
+      this._render();
+    };
+    img.onerror=()=>{if(generation===this._generation){this._imageError='Map image could not be loaded.';this._render();}};
+    img.src=url.href;
+  }
+  _resetView(){if(!this._size)return;this._zoom=1;this._view={x:0,y:0,...this._size};this._setView();}
+  _setView(){const v=this._view;if(v)this._map.setAttribute('viewBox',`${v.x} ${v.y} ${v.w} ${v.h}`);}
+  _changeZoom(op){
+    if(!this._size)return;
+    this._gesture=null;
+    if(op==='reset'){this._resetView();this._draw();return;}
+    const zoom=Math.max(1,Math.min(4,this._zoom*(op==='in'?1.35:1/1.35)));
+    const {x,y,w,h}=this._view;
+    const nw=this._size.w/zoom, nh=this._size.h/zoom;
+    this._zoom=zoom;this._view={x:x+(w-nw)/2,y:y+(h-nh)/2,w:nw,h:nh};
+    this._boundView();this._setView();this._draw();
+  }
+  _boundView(){
+    const v=this._view;
+    v.x=Math.min(Math.max(0,v.x),this._size.w-v.w);
+    v.y=Math.min(Math.max(0,v.y),this._size.h-v.h);
+  }
+  _point(e,clamp=false){
+    const ctm=this._map.getScreenCTM(); if(!ctm)return null;
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(ctm.inverse());
+    const {w,h}=this._size;
+    if(!clamp&&(p.x<0||p.y<0||p.x>w||p.y>h))return null;
+    return {x:Math.max(0,Math.min(w,p.x)),y:Math.max(0,Math.min(h,p.y))};
+  }
+  _pointerDown(e){
+    if (!this._size||this._imageError||this._gesture||e.button!==0||!e.isPrimary) return;
+    if(!this._panMode&&(!this._toRobot||this._busy||this._expect||!ALLOWED.has(this._vac?.state)||this._zones.length>=5))return;
+    const p=this._point(e);if(!p)return;
+    const matrix=this._map.getScreenCTM();
+    this._gesture={id:e.pointerId, a:p,b:p,pan:this._panMode,base:{...this._view},scale:matrix.a,sx:e.clientX,sy:e.clientY};
+    this._map.setPointerCapture(e.pointerId);this._draw();
+  }
+  _pointerMove(e){
+    const g=this._gesture;if(!g||g.id!==e.pointerId)return;
+    if(g.pan){
+      this._view={...g.base,x:g.base.x-(e.clientX-g.sx)/g.scale,y:g.base.y-(e.clientY-g.sy)/g.scale};
+      this._boundView();this._setView();
+    }else{g.b=this._point(e,true)||g.b;this._draw();}
+  }
+  _pointerUp(e){
+    const g=this._gesture;if(!g||g.id!==e.pointerId)return;
+    this._gesture=null;
+    if(!g.pan && this._toRobot && ALLOWED.has(this._vac?.state) && !this._busy && !this._expect && !this._imageError){
+      const p=this._point(e,true)||g.b;
+      if(Math.abs(p.x-g.a.x)>=2&&Math.abs(p.y-g.a.y)>=2){
+        try{this._zones.push(zoneFromPixels(g.a,p,this._toRobot,this._toMap,this._size));this._preview='';this._say('');}
+        catch(err){this._say(err.message,true);}
+      }
+    }
+    this._render();
+  }
+  _draw(){
+    this._overlay.replaceChildren();
+    if(!this._size||!this._toMap)return;
+    for(const [i,z] of this._zones.entries()){
+      const ps=corners(z).map(this._toMap), shape=svg('polygon'), label=svg('text');
+      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));shape.setAttribute('fill','#40b6ff4d');
+      shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width','2');shape.setAttribute('vector-effect','non-scaling-stroke');
+      this._overlay.append(shape);
+      label.setAttribute('x',ps.reduce((n,p)=>n+p.x,0)/4);label.setAttribute('y',ps.reduce((n,p)=>n+p.y,0)/4);
+      label.setAttribute('text-anchor','middle');label.setAttribute('dominant-baseline','central');
+      label.setAttribute('fill','white');label.setAttribute('stroke','#123');label.setAttribute('paint-order','stroke fill');
+      label.setAttribute('font-size',Math.max(9,this._size.w/40));label.textContent=String(i+1);this._overlay.append(label);
+    }
+    if(this._gesture&&!this._gesture.pan){
+      const {a,b}=this._gesture,r=svg('rect');
+      for(const [k,v] of Object.entries({x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(a.x-b.x),height:Math.abs(a.y-b.y),fill:'#43baff24',stroke:'#87ddff','stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'}))r.setAttribute(k,v);
+      this._overlay.append(r);
+    }
+  }
+  _guard(){
+    if(!this._ready()) return 'Card and integration builds do not match.';
+    if(!this._size||this._imageError)return 'The current map image is unavailable.';
+    if(!this._toRobot)return 'Map calibration is required.';
+    if(this._info.active_map_unreadable)return 'The active map is not readable.';
+    const settings=this._info.settings||{};
+    return mapGuard({expectedSize:settings.expected_size,size:this._size,mapEntity:this._source('active_map'),expectedMap:settings.expected_map,activeMap:this._state('active_map')?.state,singleMap:settings.single_map===true&&this._info.map_count===1});
+  }
+  _ready(){return this._hass?.connected!==false && this._info?.version===BUILD.version && this._info?.build_id===BUILD.id;}
+  _say(message,error=false){this._stateNotice=message;this._noticeError=error;}
+  _listFor(key){
+    if(key==='fan_speed'){const speeds=this._vac?.attributes?.fan_speed_list;return Array.isArray(speeds)?speeds:[];}
+    const s=this._state(key);
+    return available(s)&&Array.isArray(s.attributes?.options)?s.attributes.options:[];
+  }
+  _makeSetting(key,title,items,current,onChange,disabled=false){
+    const label=document.createElement('label'), select=document.createElement('select');
+    label.textContent=title;
+    for(const [value,text] of items){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option);}
+    select.value=String(current);select.disabled=disabled;
+    select.onchange=()=>{onChange(select.value);this._preview='';this._render();};
+    label.append(select);return label;
+  }
+  _renderSettings(){
+    const node=this._q('.settings');
+    const disabled=!!(this._busy||this._expect||!ALLOWED.has(this._vac?.state));
+    const specs=Object.entries(FIELDS).map(([key,label])=>[key,label,this._listFor(key),key==='fan_speed'?this._vac?.attributes?.fan_speed:this._state(key)?.state]);
+    const profiles=Array.isArray(this._config.profiles)?this._config.profiles:[];
+    const id=JSON.stringify([disabled,specs,this._profile,this._overrides,this._repeats,profiles]);
+    if(id===this._settingsKey)return;this._settingsKey=id;
+    const frag=document.createDocumentFragment();
+    frag.append(this._makeSetting('profile','Profile',[[-1,'Current settings'],...profiles.map((p,i)=>[i,String(p.name||`Profile ${i+1}`)])],this._profile,v=>{
+      this._profile=Number(v);this._overrides={};
+      const p=profiles[this._profile];
+      if(p)for(const key of Object.keys(FIELDS))if(typeof p[key]==='string')this._overrides[key]=p[key];
+      this._repeats=p?.repeats??1;
+    },disabled));
+    for(const [key,label,values,device] of specs){
+      if(!values.length)continue;
+      const current=this._overrides[key]??'';
+      const opts=[['',device?`${device} (current)`:'Use current'],...values.map(v=>[v,v])];
+      if(current&&!values.includes(current))opts.push([current,`${current} (unavailable)`]);
+      frag.append(this._makeSetting(key,label,opts,current,v=>{if(v)this._overrides[key]=v;else delete this._overrides[key];},disabled));
+    }
+    frag.append(this._makeSetting('passes','Passes',[[1,'1×'],[2,'2×'],[3,'3×']],this._repeats,v=>this._repeats=Number(v),disabled));
+    node.replaceChildren(frag);
+  }
+  _renderButtons(node,entries){
+    const key=JSON.stringify(entries);if(node._key===key)return;node._key=key;
+    node.replaceChildren(...entries.map(([action,disabled,label])=>{
+      const b=document.createElement('button');b.type='button';b.dataset.action=action;b.disabled=disabled;
+      this._decorate(b,action,label);return b;
+    }));
+  }
+  _decorate(b,action,label){
+    const title=label||LABELS[action];b.title=title;b.setAttribute('aria-label',title);
+    const icon=document.createElement('ha-icon');icon.setAttribute('icon',`mdi:${ICONS[action]}`);b.replaceChildren(icon);
+  }
+  _show(node,text){if(node.textContent!==text)node.textContent=text;}
+  _render(){
+    if(!this._config)return;
+    this._syncCalibration();
+    this._syncImage();
+    const state=this._vac?.state||'unavailable';
+    if(this._expect&&state!==this._expect.initial){
+      this._expect=null; clearTimeout(this._confirmTimer);
+      this._say(`Home Assistant reports: ${state}.`);
+    }
+    if(this._lastState!==state && ['idle','docked','returning','unavailable','unknown','error'].includes(state) && !this._busy)this._ownedZone=false;
+    this._lastState=state;
+    const previous=this._activeMap, active=this._state('active_map')?.state;
+    if(previous!==undefined&&previous!==active){this._zones=[];this._gesture=null;this._preview='';}
+    this._activeMap=active;
+    const error=this._infoError||this._imageError||(!this._size?'Waiting for map':'');
+    const mapMessage=this._q('.mapmessage'); this._show(mapMessage,error);mapMessage.hidden=!error;
+    const lock=this._q('.lock');
+    if(lock._mode!==this._panMode){lock._mode=this._panMode;this._decorate(lock,this._panMode?'draw':'pan',this._panMode?'Switch to drawing zones':'Unlock map for panning');lock.setAttribute('aria-pressed',String(this._panMode));}
+    this._map.classList.toggle('pan',this._panMode);
+    this._map.classList.toggle('disabled',!this._panMode&&!ALLOWED.has(state));
+    let transport=transportFor(state);
+    if(!transport.length) transport=['play'];
+    this._renderButtons(this._q('.transport'),transport.map(action=>[action,
+      !!this._busy || (action==='play' ? (!ALLOWED.has(state)||!this._toRobot||!this._zones.length||!this._ready()||(!this._dry&&!!this._guard())||!!this._expect||!!this._imageError) :
+      this._dry||!this._ready()||(action==='resume'&&(!this._ownedZone||!!this._guard()))),
+      action==='play'&&this._dry?'Preview zone command':undefined]));
+    this._renderButtons(this._q('.tools'),[['locate',this._dry||!available(this._vac)||!this._ready()||!!this._busy],['undo',!this._zones.length||!!this._busy],['clear',!this._zones.length||!!this._busy]]);
+    this._renderSettings();
+    const battery=this._state('battery');
+    const pct=available(battery)?battery.state:this._vac?.attributes?.battery_level;
+    const progress=this._state('progress');
+    const stateLabel=state[0].toUpperCase()+state.slice(1);
+    this._show(this._q('.state'),`${stateLabel}${pct!=null?` · ${pct}%`:''}${state==='cleaning'&&available(progress)?` · ${progress.state}% cleaned`:''} · ${this._zones.length} zone${this._zones.length===1?'':'s'}${this._dry?' · Preview only':''}`);
+    const status=this._q('.status'); const guard=!this._dry&&this._ready()?this._guard():'';
+    this._show(status,this._stateNotice||this._infoError||(this._info&&!this._ready()?'Version mismatch. Reload the matching card.':guard)||(!this._toRobot?'Map view only. Add calibration in Vacuum Manager settings.':this._panMode?'Drag to pan. Lock the map to draw cleanup zones.':'Drag to select an area.'));
+    status.classList.toggle('error',!!(this._noticeError||guard||this._infoError||this._info&&!this._ready()));
+    this._renderTiles();
+    const hash=c=>c?.slice(0,12)||'—';
+    const pairs=this._zones.map(z=>`[${z.join(', ')}]`).join('  ');
+    this._show(this._q('.diagnostic'),`Card v${BUILD.version} · ${hash(BUILD.id)}\nBackend ${this._info?`v${this._info.version} · ${hash(this._info.build_id)}`:'—'}\nVacuum: ${this._info?.device?.name||this._vac?.attributes?.friendly_name||'—'}\nModel: ${this._info?.device?.model||'—'}\nCalibration: ${this._calSource||'—'}\nImage: ${this._size?`${this._size.w} × ${this._size.h} px`:'—'}\nActive map: ${active??'not detected'}\nMap updated: ${this._mapState()?.last_changed||'—'}\n${pairs?`Zone coordinates: ${pairs}\n`:''}${this._preview}`);
+    this._draw();
+  }
+  _renderTiles(){
+    const data=[['Fan speed','fan',this._vac?.attributes?.fan_speed??'—']];
+    for(const [key,[title,icon]] of Object.entries(TILES)){
+      const s=this._state(key), unit=s?.attributes?.unit_of_measurement;
+      let value=available(s)?`${s.state}${unit?` ${unit}`:''}`:'—';
+      if(available(s)&&['main_brush','side_brush','filter','sensors'].includes(key)&&unit==='s'&&Number.isFinite(Number(s.state)))value=`${Math.round(Number(s.state)/360)/10} h`;
+      data.push([title,icon,value]);
+    }
+    const stamp=JSON.stringify(data);if(stamp===this._tileKey)return;this._tileKey=stamp;
+    this._q('.tiles').replaceChildren(...data.map(([title,icon,value])=>{
+      const d=document.createElement('div');d.className='tile';
+      const ico=document.createElement('ha-icon');ico.setAttribute('icon',`mdi:${icon}`);
+      const text=document.createElement('div'), label=document.createElement('div'), val=document.createElement('div');
+      label.className='tile-label';label.textContent=title;val.className='tile-value';val.textContent=value;
+      text.append(label,val);d.append(ico,text);return d;
+    }));
+  }
+  _buttonClick(e){
+    const b=e.target.closest('button');if(!b||b.disabled)return;
+    const a=b.dataset.action;
+    if(a==='undo'||a==='clear'){
+      if(a==='undo')this._zones.pop();else this._zones=[];
+      this._preview='';this._say('');this._render();return;
+    }
+    if(a==='play') void this._clean();else void this._transport(a);
+  }
+  async _call(domain,service,data={},target=this._entity){
+    if(!target||!this._hass.services?.[domain]?.[service])throw new Error(`${domain}.${service} is not available.`);
+    // HA frontend callService uses the current user's ordinary entity permissions.
+    return this._hass.callService(domain,service,data,{entity_id:target});
+  }
+  _settingsPlan(){
+    const plan=[];
+    for(const key of Object.keys(FIELDS)){
+      const option=this._overrides[key];if(!option)continue;
+      if(!this._listFor(key).includes(option))throw new Error(`${FIELDS[key]} option “${option}” isn't available.`);
+      if(key==='fan_speed')plan.push(['vacuum','set_fan_speed',{fan_speed:option},this._entity]);
+      else plan.push(['select','select_option',{option},this._source(key)]);
+    }
+    return plan;
+  }
+  _waitState(initial){
+    if(this._vac?.state!==initial){this._say(`Home Assistant reports: ${this._vac?.state}.`);return;}
+    this._expect={initial};this._say('Command accepted by Home Assistant. Waiting for robot status…');
+    clearTimeout(this._confirmTimer);
+    this._confirmTimer=setTimeout(()=>{
+      this._expect=null;
+      this._say('No state change confirmed yet. Check the robot before retrying.',true);this._render();
+    },45000);
+  }
+  async _readBackForWrite(){
+    // Recheck local binding, options and current user's rights before using any HA action.
+    const prior=this._info;
+    const fresh=await this._hass.callWS({type:'vacuum_manager/info'});
+    this._info=fresh;
+    const same=['entity','map_entity','map_count','active_map_unreadable','entities','settings'].every(key=>
+      JSON.stringify(prior?.[key])===JSON.stringify(fresh?.[key]));
+    if(!same||!this._ready()||this._dry){
+      this._zones=[];this._preview='';this._ownedZone=false;
+      throw new Error('Vacuum settings, access, or map changed. No command was sent. Review and try again.');
+    }
+  }
+  async _clean(){
+    if(this._busy||this._expect||!this._ready()||!this._toRobot||this._imageError||!ALLOWED.has(this._vac?.state))return;
+    let plan, payload;
+    try{payload=zonePayload(this._zones,this._repeats);plan=this._settingsPlan();}
+    catch(err){this._say(err.message,true);this._render();return;}
+    if(this._dry){
+      this._preview=JSON.stringify({preview_only:true,settings:plan.map(([d,s,data,entity])=>({action:`${d}.${s}`,entity,data})),action:'vacuum.send_command',entity:this._entity,data:payload},null,2);
+      this._say('Preview only. No settings or cleaning commands were sent.');this._q('details').open=true;this._render();return;
+    }
+    const guard=this._guard();if(guard){this._say(guard,true);this._render();return;}
+    const state=this._vac.state;
+    const calibrationAtStart=this._calKey;
+    if(plan.length&&!window.confirm('Apply these settings and clean the selected zones? Changed settings may remain on the vacuum after this test run.'))return;
+    this._busy=true;this._render();
+    let attemptedSettings=false;
+    try{
+      await this._readBackForWrite();
+      if(!this._hass.services?.vacuum?.send_command)throw new Error('vacuum.send_command is not available.');
+      for(const cmd of plan){
+        if(calibrationAtStart!==this._calKey||!ALLOWED.has(this._vac?.state)||this._guard())throw new Error('Robot, calibration or map changed before dispatch.');
+        attemptedSettings=true;await this._call(...cmd);
+      }
+      if(calibrationAtStart!==this._calKey||!ALLOWED.has(this._vac?.state)||this._guard())throw new Error('Robot, calibration or map changed before dispatch.');
+      await this._call('vacuum','send_command',payload);
+      this._ownedZone=true;this._zones=[];this._preview='';this._waitState(state);
+    }catch(err){this._say(`${err.message||'Zone request failed.'}${attemptedSettings?' Some settings may already have changed.':''} No whole-floor command was sent.`,true);}
+    finally{this._busy=false;this._render();}
+  }
+  async _transport(action){
+    if(this._busy||this._dry||!this._ready()||!available(this._vac))return;
+    const state=this._vac.state;
+    if(action!=='locate'&&!transportFor(state).includes(action))return;
+    if(action==='resume'&&(!this._ownedZone||!!this._guard()))return;
+    this._busy=true;this._render();
+    try{
+      await this._readBackForWrite();
+      if(!available(this._vac)||(action!=='locate'&&!transportFor(this._vac.state).includes(action)))throw new Error('Vacuum state changed; try again.');
+      if(action==='resume'&&(!this._ownedZone||this._guard()))throw new Error('The paused zone is not confirmed.');
+      if(action==='resume')await this._call('vacuum','send_command',{command:'resume_zoned_clean'});
+      else await this._call('vacuum',action);
+      if(['stop','return_to_base'].includes(action))this._ownedZone=false;
+      if(action==='locate')this._say('Locate requested.');else this._waitState(state);
+    }catch(err){this._say(err.message||'Vacuum action failed.',true);}
+    finally{this._busy=false;this._render();}
+  }
+}
+
+if(!customElements.get('vacuum-manager-card')){
+  customElements.define('vacuum-manager-card',VacuumManagerCard);
+  (window.customCards ||= []).push({type:'vacuum-manager-card',name:'Vacuum Manager',preview:false,description:'Zone-first Roborock control card'});
+}
