@@ -1,0 +1,19 @@
+{
+  "config": {
+    "step": {
+      "user": {"title": "Select your Roborock vacuum", "description": "Reuse a vacuum already connected through Home Assistant's Roborock integration. No pairing or robot commands are sent during setup.", "data": {"vacuum": "Vacuum"}},
+      "map": {"title": "Select the map image", "description": "Only images from this vacuum are offered. Select the saved map you want to use. Cleaning starts in preview-only mode.", "data": {"map_image": "Map image"}}
+    },
+    "error": {"invalid_choice": "That selection is no longer available. Try an enabled entity."},
+    "abort": {"already_configured": "Vacuum Manager is already configured.", "no_vacuum": "No enabled Roborock vacuum was found. Configure the built-in Roborock integration first.", "no_map": "No enabled Roborock image was found for this vacuum. Enable its map image in Home Assistant, then try again."}
+  },
+  "options": {
+    "step": {"init": {
+      "title": "Vacuum Manager map and preview settings",
+      "description": "Leave Preview only enabled until you verify a zone on this exact map. Image dimensions and the current map name appear under Build & zone diagnostics on the card.",
+      "data": {"preview_only": "Preview only", "single_map": "Confirm this robot uses only one saved map", "expected_map": "Expected active-map state", "map_width": "Verified image width (pixels)", "map_height": "Verified image height (pixels)", "calibration": "Optional local calibration (JSON)"},
+      "data_description": {"preview_only": "Preview never sends a robot command.", "single_map": "Use only if no active-map state is exposed and the robot has just one map.", "expected_map": "Required for live cleaning if an active-map select is detected.", "calibration": "Three pairs of map (pixel) and vacuum (robot coordinate) points. Leave blank when the image already provides valid calibration metadata."}
+    }},
+    "error": {"invalid_calibration": "Enter exactly three finite, noncollinear point pairs as JSON, or leave blank.", "invalid_dimension": "Enter a whole number from 1 to 20000. Both dimensions are required for live mode."}
+  }
+}

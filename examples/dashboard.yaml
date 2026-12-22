@@ -1,0 +1,10 @@
+# Paste into a Manual dashboard card, or pick Vacuum Manager from the card picker.
+# This explicit override keeps this particular card in preview even if an admin
+# later permits live tests in the integration options.
+type: custom:vacuum-manager-card
+dry_run: true
+profiles:
+  - name: One pass
+    repeats: 1
+  - name: Two passes
+    repeats: 2
