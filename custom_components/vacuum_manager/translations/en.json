@@ -10,7 +10,7 @@
   "options": {
     "step": {"init": {
       "title": "Vacuum Manager map and preview settings",
-      "description": "Leave Preview only enabled until you verify a zone on this exact map. Image dimensions and the current map name appear under Build & zone diagnostics on the card.",
+      "description": "[Open the admin Room Editor](/vacuum-manager-rooms).\n\nLeave Preview only enabled until you verify a zone on this exact map. Image dimensions and the current map name appear under Build & zone diagnostics on the card.",
       "data": {"preview_only": "Preview only", "single_map": "Confirm this robot uses only one saved map", "expected_map": "Expected active-map state", "map_width": "Verified image width (pixels)", "map_height": "Verified image height (pixels)", "calibration": "Optional local calibration (JSON)"},
       "data_description": {"preview_only": "Preview never sends a robot command.", "single_map": "Use only if no active-map state is exposed and the robot has just one map.", "expected_map": "Required for live cleaning if an active-map select is detected.", "calibration": "Three pairs of map (pixel) and vacuum (robot coordinate) points. Leave blank when the image already provides valid calibration metadata."}
     }},

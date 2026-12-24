@@ -4,7 +4,7 @@ from pathlib import Path
 import probatio as vol
 
 from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
-from homeassistant.components import frontend, websocket_api
+from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryError
@@ -15,15 +15,21 @@ from .const import (CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_HEIGHT, MAP_UID, MAP_
                     PREVIEW, SINGLE_MAP, UPSTREAM, VACUUM_UID)
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 
+from .room_api import setup_room_api
+
+PANEL_PATH = "vacuum-manager-rooms"
+PANEL_ROUTE = f"/vacuum_manager/assets/{VERSION}/{BUILD_ID}/vacuum-manager-rooms.js"
 CARD_ROUTE = f"/vacuum_manager/assets/{VERSION}/{BUILD_ID}/vacuum-manager-card.js"
 
 
 async def async_setup(hass, config):
-    """Serve only a JavaScript file; map and device data stay behind HA access checks."""
-    script = Path(__file__).parent / "www" / "vacuum-manager-card.js"
-    if not await hass.async_add_executor_job(script.is_file):
+    """Serve only JavaScript assets; map and device data stay behind HA access checks."""
+    www = Path(__file__).parent / "www"
+    paths = [(CARD_ROUTE, www / "vacuum-manager-card.js"), (PANEL_ROUTE, www / "vacuum-manager-rooms.js")]
+    if not await hass.async_add_executor_job(lambda: all(path.is_file() for _, path in paths)):
         return False
-    await hass.http.async_register_static_paths([StaticPathConfig(CARD_ROUTE, str(script), True)])
+    await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), True) for url, path in paths])
+    setup_room_api(hass)
     websocket_api.async_register_command(hass, websocket_info)
     return True
 
@@ -31,6 +37,10 @@ async def async_setup(hass, config):
 async def async_setup_entry(hass, entry):
     if VACUUM_UID not in entry.data or MAP_UID not in entry.data:
         raise ConfigEntryError("Missing device or map binding. Add Vacuum Manager with a valid Roborock device and map.")
+    await panel_custom.async_register_panel(
+        hass, webcomponent_name="vacuum-manager-room-editor", frontend_url_path=PANEL_PATH,
+        sidebar_title=None, sidebar_icon=None, module_url=PANEL_ROUTE, require_admin=True,
+    )
     frontend.add_extra_js_url(hass, CARD_ROUTE)
     hass.data[DOMAIN] = entry
     return True
@@ -39,6 +49,7 @@ async def async_setup_entry(hass, entry):
 async def async_unload_entry(hass, entry):
     if hass.data.get(DOMAIN) is entry:
         hass.data.pop(DOMAIN)
+        frontend.async_remove_panel(hass, PANEL_PATH)
         frontend.remove_extra_js_url(hass, CARD_ROUTE)
     return True
 
