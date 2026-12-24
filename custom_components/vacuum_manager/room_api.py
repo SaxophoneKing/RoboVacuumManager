@@ -17,7 +17,7 @@ from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .room_layout import shape_rings
-from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit
+from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit, surface_edit
 from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
@@ -143,6 +143,13 @@ def _draft(fp, msg, areas, floors, retain_empty=()):
     if action == "resolve":
         return resolve(fp, regions, plans, areas, msg.get("issue"), msg.get("target_region"),
                        msg.get("target_area"), msg.get("new_id"), retain_empty=retain_empty)
+    if action in ("surface_find", "surface_apply"):
+        if msg.get("surface_id") != fp.surface_id:
+            raise ValueError("The surface scan changed. Refresh map before checking again.")
+        if action == "surface_apply" and not msg.get("surface_hint"):
+            raise ValueError("Select a surface alignment to apply.")
+        return surface_edit(fp, regions, areas, plans, msg.get("surface_hint") if action == "surface_apply" else None,
+                            retain_empty=retain_empty)
     if action in ("divide", "merge"):
         return review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))
     raise ValueError("Unknown room draft action.")
@@ -153,7 +160,7 @@ def _initial_view(fp, layout, stale, areas, floors):
                                      allow_missing=True)
     coverage = describe(fp, regions, areas, plans, retain_empty=_saved_ids(layout or {}) if not stale else ())
     return {"size": list(fp.size), "identity": fp.identity, "unresolved": fp.unresolved,
-            "scan": fp.scan, "unknown": fp.unknown,
+            "scan": fp.scan, "unknown": fp.unknown, "surface_id": fp.surface_id,
             "image": b64encode(fp.png).decode("ascii"), "outline": shape_rings(fp.shape), **coverage}
 
 
@@ -222,6 +229,8 @@ _COMMON = {
     vol.Optional("first"): str,
     vol.Optional("other"): str,
     vol.Optional("points"): list,
+    vol.Optional("surface_id"): str,
+    vol.Optional("surface_hint"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response

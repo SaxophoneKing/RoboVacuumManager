@@ -12,6 +12,7 @@ from .room_coverage import (
     verify_transfer,
 )
 from .room_layout import MAX_REGIONS, MAX_VERTICES, _identifier, shape_of, shape_rings, validate_layout
+from .room_surface import suggestions, transfer
 
 
 def serialize_region(region):
@@ -159,3 +160,36 @@ def check_publish(footprint, regions, *, retain_empty=()):
     if max(sum(_vertices(r["polygons"]) for r in group) for group in (approved, displayed)) > MAX_VERTICES:
         raise ValueError("This map has too many outline vertices to review.")
     return approved, effective_ids
+
+
+def surface_edit(footprint, regions, areas, plans, requested=None, *, retain_empty=()):
+    if footprint.surface_id is None:
+        raise ValueError("No usable carpet scan is available in this cached map.")
+    before = analyze(footprint.shape, regions)
+    if footprint.unresolved or not before.can_publish:
+        raise ValueError("Resolve coverage issues before aligning room boundaries.")
+    by_id = {r.id: r for r in regions}
+    hints = []
+    for hint in suggestions(footprint, before.regions):
+        if requested is not None and hint["id"] != requested:
+            continue
+        a, b = (by_id[r] for r in hint["rooms"])
+        try:
+            shapes = transfer(footprint, a, b, hint, [r for r in regions if r.id not in hint["rooms"]])
+            changes = {r.id: replace(r, shape=s) for r, s in zip((a, b), shapes, strict=True)}
+            edited = tuple(changes.get(r.id, r) for r in regions)
+            after = analyze(footprint.shape, edited)
+            require_complete(after)
+            if {r.id for r in after.regions} != {r.id for r in before.regions}:
+                raise ValueError("The alignment would remove a displayed room.")
+            result = describe(footprint, edited, areas, plans, retain_empty=retain_empty, result=after)
+        except (GEOSException, ValueError):
+            if requested is not None:
+                raise ValueError("The alignment no longer preserves both rooms and complete floor coverage. Nothing changed.") from None
+            continue
+        if requested is not None:
+            return result
+        hints.append(hint)
+    if requested is not None:
+        raise ValueError("The surface suggestion is no longer current. Check for surface changes again.")
+    return {"suggestions": hints}

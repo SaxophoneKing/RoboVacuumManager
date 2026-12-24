@@ -1,6 +1,6 @@
 # Vacuum Manager
 
-Zone-first Home Assistant card for an existing Roborock integration. Vacuum Manager uses Home Assistant's device and entity registries; it does not pair with the vacuum, ask for credentials, connect to the Local Server separately, or send its own map polling requests. It works with whichever connection the existing Roborock integration uses, including a working local-server setup. This release binds one vacuum and one map per Home Assistant instance. Other brands, native room edits, and floor-surface detection are out of scope for this release.
+Zone-first Home Assistant card for an existing Roborock integration. Vacuum Manager uses Home Assistant's device and entity registries; it does not pair with the vacuum, ask for credentials, connect to the Local Server separately, or send its own map polling requests. It works with whichever connection the existing Roborock integration uses, including a working local-server setup. This release binds one vacuum and one map per Home Assistant instance. Other brands and native room edits are out of scope for this release.
 
 ## Install through Home Assistant
 
@@ -56,6 +56,14 @@ Open **Settings → Devices & services → Vacuum Manager → Configure → Open
 
 **Live acceptance check:** Trace and assign Dining Room once with the furniture in place; only enclosed traversable patches should be cleared. Move a chair, run a normal cleanup, then refresh after Home Assistant receives its next map frame. If the robot reports the newly open floor within the same frame, verify the Dining Room shading expands and the saved room revision and Area stay the same. Move the chair back and check the reverse if the robot reports it as blocked. Check the robot's cleaning path separately. This release does not start, schedule, or dispatch Room Cleanup, and never saves a native map to the robot. If the robot only changes its path or obstacle markers, there is no confirmed floor-grid change for the editor to display.
 
+## Align shared boundaries to surface changes (v0.2.5)
+
+After all floor is assigned without overlaps or voids, choose **Find surface changes**. Dashed cyan lines flag shared room boundaries near a detectable carpet transition. Select a line or its room-pair button to compare the current boundary (dashed white) with the proposed fit (solid cyan). **Apply to draft** updates both rooms together, keeps their Area assignments, and supports **Undo edit**. Nothing is saved until **Review layout → Publish layout**; nothing is written to the vacuum.
+
+The editor reads the carpet mask from the supported cached Roborock V1 map. It averages small scan irregularities, keeps sustained corners, and follows curves as a smooth polyline at map resolution. Boundary endpoints stay attached to their original joins; short tapers may connect the fit to those anchors. Missing, too-short, or ambiguous transitions are skipped. This does not identify changes between hard floor materials (for example, tile and wood) unless a future provider reports them. Unsupported or missing surface data does not disable the other Room Editor features.
+
+**Live check:** Use a known carpet-to-hard-floor transition near a shared room boundary. Check the preview against the physical threshold before applying. Confirm both Area assignments and zero coverage issues, test Undo, and then publish and reload if satisfied. Refresh the map and search again if the scan changed during review.
+
 ## Release and update
 
 This repository is distributed as a single integration with bundled JavaScript for the card and room editor under `custom_components/vacuum_manager/www/`. Keep both bundles and the build metadata in git. A trusted reviewer can regenerate and check them locally or in a Codespace:
@@ -70,6 +78,6 @@ node --check custom_components/vacuum_manager/www/vacuum-manager-card.js
 node --check custom_components/vacuum_manager/www/vacuum-manager-rooms.js
 ```
 
-Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.2.3` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
+Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.2.5` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
 
 This project is intended as a first test release; device and browser behavior must be validated on the target HA installation. Removed or renamed devices may require readding the Vacuum Manager entry if their upstream registry identity changes; normal entity ID renames keep the stored registry identity. No connection to the vacuum or GitHub is needed to build the bundle. Home Assistant Marketplace does need access to GitHub to install or check updates; the vacuum does not.
