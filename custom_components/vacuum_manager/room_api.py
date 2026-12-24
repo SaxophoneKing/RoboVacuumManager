@@ -144,12 +144,15 @@ def _draft(fp, msg, areas, floors, retain_empty=()):
         return resolve(fp, regions, plans, areas, msg.get("issue"), msg.get("target_region"),
                        msg.get("target_area"), msg.get("new_id"), retain_empty=retain_empty)
     if action in ("surface_find", "surface_apply"):
-        if msg.get("surface_id") != fp.surface_id:
+        manual = msg.get("surface_manual", False)
+        if not manual and msg.get("surface_id") != fp.surface_id:
             raise ValueError("The surface scan changed. Refresh map before checking again.")
         if action == "surface_apply" and not msg.get("surface_hint"):
             raise ValueError("Select a surface alignment to apply.")
         return surface_edit(fp, regions, areas, plans, msg.get("surface_hint") if action == "surface_apply" else None,
-                            retain_empty=retain_empty)
+                            retain_empty=retain_empty, picked=msg.get("surface_pick"),
+                            mode=msg.get("surface_shape", "auto"), corners=msg.get("surface_corners", 1),
+                            target=msg.get("surface_target"), manual=manual, points=msg.get("points", ()))
     if action in ("divide", "merge"):
         return review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))
     raise ValueError("Unknown room draft action.")
@@ -231,6 +234,11 @@ _COMMON = {
     vol.Optional("points"): list,
     vol.Optional("surface_id"): str,
     vol.Optional("surface_hint"): str,
+    vol.Optional("surface_pick"): list,
+    vol.Optional("surface_shape"): str,
+    vol.Optional("surface_corners"): int,
+    vol.Optional("surface_target"): str,
+    vol.Optional("surface_manual"): bool,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
