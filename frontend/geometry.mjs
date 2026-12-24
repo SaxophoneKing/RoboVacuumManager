@@ -20,16 +20,72 @@ export function affine(from, to) {
 
 export const corners = ([x1,y1,x2,y2]) => [{x:x1,y:y1},{x:x2,y:y1},{x:x2,y:y2},{x:x1,y:y2}];
 
+// Use the same padded envelope for edits and for the outline drawn by the card.
+export const zoneEdgePadding = ({w,h}) => Math.min(24, Math.min(w,h)*0.10);
+const MIN_SIDE = 50;
+
+function overlapsImage(outline,{w,h}) {
+  // SAT for the image rectangle and the reprojected robot rectangle. A touch
+  // at an edge or a corner is not an overlap.
+  const image=corners([0,0,w,h]);
+  const axes=[{x:1,y:0},{x:0,y:1}];
+  for(let i=0;i<2;i++){
+    const a=outline[i], b=outline[i+1], length=Math.hypot(b.x-a.x,b.y-a.y);
+    if(!length)return false;
+    axes.push({x:(a.y-b.y)/length,y:(b.x-a.x)/length});
+  }
+  return axes.every(({x,y})=>{
+    const p=outline.map(a=>a.x*x+a.y*y), q=image.map(a=>a.x*x+a.y*y);
+    return Math.min(Math.max(...p),Math.max(...q))-Math.max(Math.min(...p),Math.min(...q))>1e-7;
+  });
+}
+
+export function validZone(zone,toMap,size){
+  if(!Array.isArray(zone)||zone.length!==4||zone.some(n=>!Number.isSafeInteger(n))||
+    zone[2]-zone[0]<MIN_SIDE||zone[3]-zone[1]<MIN_SIDE)return false;
+  const outline=corners(zone).map(toMap), pad=zoneEdgePadding(size);
+  return outline.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&
+    p.x>=-pad&&p.y>=-pad&&p.x<=size.w+pad&&p.y<=size.h+pad)&&overlapsImage(outline,size);
+}
+
 export function zoneFromPixels(a,b, toRobot, toMap, size) {
   const ps = corners([a.x,a.y,b.x,b.y]).map(toRobot);
   const x=ps.map(p=>p.x), y=ps.map(p=>p.y);
   const zone=[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)].map(Math.round);
-  if (zone[2]-zone[0]<50 || zone[3]-zone[1]<50) throw new Error('Drag a larger cleaning zone.');
-  const outline=corners(zone).map(toMap);
-  if (outline.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>size.w||p.y>size.h)) {
-    throw new Error('The cleaning rectangle extends beyond the map image. Draw it farther from the edge.');
-  }
+  if (!validZone(zone,toMap,size)) throw new Error('A zone must overlap the map and stay near its edge.');
   return zone;
+}
+
+export function addZoneInView(view,index,toRobot,toMap,size){
+  const {x,y,w,h}=view;
+  const offsets=[[0,0],[.10,.10],[-.10,-.10],[.10,-.10],[-.10,.10]];
+  const [dx,dy]=offsets[index%offsets.length];
+  const cx=x+w*(.5+dx), cy=y+h*(.5+dy);
+  const halfW=w*.17, halfH=h*.17;
+  return zoneFromPixels({x:cx-halfW,y:cy-halfH},{x:cx+halfW,y:cy+halfH},toRobot,toMap,size);
+}
+
+export function dragZone(base,delta,corner,toMap,size){
+  if(!validZone(base,toMap,size)||!Number.isFinite(delta.x)||!Number.isFinite(delta.y))return base;
+  const at=(ratio)=>{
+    const dx=Math.round(delta.x*ratio),dy=Math.round(delta.y*ratio);
+    const [x1,y1,x2,y2]=base;
+    if(corner===null)return [x1+dx,y1+dy,x2+dx,y2+dy];
+    // Keep the opposite corner fixed and prevent handles from flipping sides.
+    return [corner===0||corner===3?Math.min(x2-MIN_SIDE,x1+dx):x1,
+      corner===0||corner===1?Math.min(y2-MIN_SIDE,y1+dy):y1,
+      corner===1||corner===2?Math.max(x1+MIN_SIDE,x2+dx):x2,
+      corner===2||corner===3?Math.max(y1+MIN_SIDE,y2+dy):y2];
+  };
+  const target=at(1);
+  if(validZone(target,toMap,size))return target;
+  // Reaching the limit should feel like hitting an edge, not losing the box.
+  let lo=0,hi=1,best=base;
+  for(let i=0;i<24;i++){
+    const mid=(lo+hi)/2, trial=at(mid);
+    if(validZone(trial,toMap,size)){best=trial;lo=mid;}else hi=mid;
+  }
+  return best;
 }
 
 export function zonePayload(zones,repeats) {
@@ -45,9 +101,15 @@ export function zonePayload(zones,repeats) {
 export function transportFor(state) {
   if (state==='cleaning') return ['pause','stop','return_to_base'];
   if (state==='paused') return ['resume','stop','return_to_base'];
-  if (state==='returning') return ['stop'];
-  if (state==='docked'||state==='idle') return ['play'];
-  return [];
+  if (state==='returning') return ['stop','return_to_base'];
+  if (state==='docked') return ['play'];
+  if (state==='idle') return ['play','return_to_base'];
+  return ['return_to_base'];
+}
+
+export function transportAllowed(state,action){
+  return action!=='play'&&!['unknown','unavailable',''].includes(state)&&
+    !(action==='return_to_base'&&state==='returning')&&transportFor(state).includes(action);
 }
 
 export function mapGuard({expectedSize, size, mapEntity, expectedMap, activeMap, singleMap}) {
