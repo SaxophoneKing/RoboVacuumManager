@@ -1,4 +1,4 @@
-// Vacuum Manager 0.1.0 / build e4e9e62f8a514a225710
+// Vacuum Manager 0.1.1 / build 9eb487c3c79c5c5e9be9
 (() => {
 // Pure affine transform and zone encoding. Coordinates are in source image pixels
 // and Roborock's native coordinate units, respectively.
@@ -22,16 +22,72 @@ function affine(from, to) {
 
 const corners = ([x1,y1,x2,y2]) => [{x:x1,y:y1},{x:x2,y:y1},{x:x2,y:y2},{x:x1,y:y2}];
 
+// Use the same padded envelope for edits and for the outline drawn by the card.
+const zoneEdgePadding = ({w,h}) => Math.min(24, Math.min(w,h)*0.10);
+const MIN_SIDE = 50;
+
+function overlapsImage(outline,{w,h}) {
+  // SAT for the image rectangle and the reprojected robot rectangle. A touch
+  // at an edge or a corner is not an overlap.
+  const image=corners([0,0,w,h]);
+  const axes=[{x:1,y:0},{x:0,y:1}];
+  for(let i=0;i<2;i++){
+    const a=outline[i], b=outline[i+1], length=Math.hypot(b.x-a.x,b.y-a.y);
+    if(!length)return false;
+    axes.push({x:(a.y-b.y)/length,y:(b.x-a.x)/length});
+  }
+  return axes.every(({x,y})=>{
+    const p=outline.map(a=>a.x*x+a.y*y), q=image.map(a=>a.x*x+a.y*y);
+    return Math.min(Math.max(...p),Math.max(...q))-Math.max(Math.min(...p),Math.min(...q))>1e-7;
+  });
+}
+
+function validZone(zone,toMap,size){
+  if(!Array.isArray(zone)||zone.length!==4||zone.some(n=>!Number.isSafeInteger(n))||
+    zone[2]-zone[0]<MIN_SIDE||zone[3]-zone[1]<MIN_SIDE)return false;
+  const outline=corners(zone).map(toMap), pad=zoneEdgePadding(size);
+  return outline.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&
+    p.x>=-pad&&p.y>=-pad&&p.x<=size.w+pad&&p.y<=size.h+pad)&&overlapsImage(outline,size);
+}
+
 function zoneFromPixels(a,b, toRobot, toMap, size) {
   const ps = corners([a.x,a.y,b.x,b.y]).map(toRobot);
   const x=ps.map(p=>p.x), y=ps.map(p=>p.y);
   const zone=[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)].map(Math.round);
-  if (zone[2]-zone[0]<50 || zone[3]-zone[1]<50) throw new Error('Drag a larger cleaning zone.');
-  const outline=corners(zone).map(toMap);
-  if (outline.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>size.w||p.y>size.h)) {
-    throw new Error('The cleaning rectangle extends beyond the map image. Draw it farther from the edge.');
-  }
+  if (!validZone(zone,toMap,size)) throw new Error('A zone must overlap the map and stay near its edge.');
   return zone;
+}
+
+function addZoneInView(view,index,toRobot,toMap,size){
+  const {x,y,w,h}=view;
+  const offsets=[[0,0],[.10,.10],[-.10,-.10],[.10,-.10],[-.10,.10]];
+  const [dx,dy]=offsets[index%offsets.length];
+  const cx=x+w*(.5+dx), cy=y+h*(.5+dy);
+  const halfW=w*.17, halfH=h*.17;
+  return zoneFromPixels({x:cx-halfW,y:cy-halfH},{x:cx+halfW,y:cy+halfH},toRobot,toMap,size);
+}
+
+function dragZone(base,delta,corner,toMap,size){
+  if(!validZone(base,toMap,size)||!Number.isFinite(delta.x)||!Number.isFinite(delta.y))return base;
+  const at=(ratio)=>{
+    const dx=Math.round(delta.x*ratio),dy=Math.round(delta.y*ratio);
+    const [x1,y1,x2,y2]=base;
+    if(corner===null)return [x1+dx,y1+dy,x2+dx,y2+dy];
+    // Keep the opposite corner fixed and prevent handles from flipping sides.
+    return [corner===0||corner===3?Math.min(x2-MIN_SIDE,x1+dx):x1,
+      corner===0||corner===1?Math.min(y2-MIN_SIDE,y1+dy):y1,
+      corner===1||corner===2?Math.max(x1+MIN_SIDE,x2+dx):x2,
+      corner===2||corner===3?Math.max(y1+MIN_SIDE,y2+dy):y2];
+  };
+  const target=at(1);
+  if(validZone(target,toMap,size))return target;
+  // Reaching the limit should feel like hitting an edge, not losing the box.
+  let lo=0,hi=1,best=base;
+  for(let i=0;i<24;i++){
+    const mid=(lo+hi)/2, trial=at(mid);
+    if(validZone(trial,toMap,size)){best=trial;lo=mid;}else hi=mid;
+  }
+  return best;
 }
 
 function zonePayload(zones,repeats) {
@@ -47,9 +103,15 @@ function zonePayload(zones,repeats) {
 function transportFor(state) {
   if (state==='cleaning') return ['pause','stop','return_to_base'];
   if (state==='paused') return ['resume','stop','return_to_base'];
-  if (state==='returning') return ['stop'];
-  if (state==='docked'||state==='idle') return ['play'];
-  return [];
+  if (state==='returning') return ['stop','return_to_base'];
+  if (state==='docked') return ['play'];
+  if (state==='idle') return ['play','return_to_base'];
+  return ['return_to_base'];
+}
+
+function transportAllowed(state,action){
+  return action!=='play'&&!['unknown','unavailable',''].includes(state)&&
+    !(action==='return_to_base'&&state==='returning')&&transportFor(state).includes(action);
 }
 
 function mapGuard({expectedSize, size, mapEntity, expectedMap, activeMap, singleMap}) {
@@ -73,10 +135,10 @@ function chooseCalibration(reported, local) {
 }
 
 
-const BUILD = Object.freeze({version:'0.1.0',id:'e4e9e62f8a514a225710'});
+const BUILD = Object.freeze({version:'0.1.1',id:'9eb487c3c79c5c5e9be9'});
 const ALLOWED = new Set(['idle','docked']);
-const LABELS = {play:'Clean selected zones',pause:'Pause',resume:'Resume zone clean',stop:'Stop',return_to_base:'Return to dock',locate:'Locate',undo:'Undo zone',clear:'Clear zones',pan:'Pan map',draw:'Draw zones'};
-const ICONS = {play:'play',pause:'pause',resume:'play',stop:'stop',return_to_base:'home-map-marker',locate:'map-marker',undo:'undo',clear:'close',pan:'lock',draw:'lock-open-variant'};
+const LABELS = {play:'Clean selected zones',pause:'Pause',resume:'Resume zone clean',stop:'Stop',return_to_base:'Return to dock',locate:'Locate',add:'Add Zone',undo:'Undo zone',clear:'Clear zones',pan:'Pan map',draw:'Draw zones'};
+const ICONS = {play:'play',pause:'pause',resume:'play',stop:'stop',return_to_base:'home-map-marker',locate:'map-marker',add:'plus',undo:'undo',clear:'close',pan:'lock',draw:'lock-open-variant'};
 const FIELDS = {cleaning_mode:'Cleaning mode',fan_speed:'Suction',mop_intensity:'Water',mop_route:'Mop route'};
 const TILES = {main_brush:['Main brush left','brush'],side_brush:['Side brush left','brush-outline'],sensors:['Sensors left','radar'],filter:['Filter left','air-filter'],count:['Cleaning count','counter'],area:['Cleaned area','texture-box'],time:['Cleaning time','timer-outline']};
 const svg = (name) => document.createElementNS('http://www.w3.org/2000/svg',name);
@@ -86,8 +148,12 @@ const style = `
   :host{display:block;--vm-accent:var(--primary-color,#03a9f4);--vm-border:var(--divider-color,#474747)}
   ha-card{overflow:hidden;color:var(--primary-text-color,#eee)}
   .map{position:relative;background:var(--card-background-color,#202020);margin:12px 12px 0}
-  svg{display:block;width:100%;height:clamp(230px,70vw,405px);touch-action:none;user-select:none;cursor:crosshair}
-  svg.pan{cursor:grab} svg.disabled{cursor:default}
+  svg{display:block;width:100%;height:clamp(230px,70vw,405px);touch-action:none;user-select:none;cursor:default}
+  svg.pan{cursor:grab} svg.editable [data-zone]{cursor:move}
+  svg.editable [data-diagonal="nwse"]{cursor:nwse-resize}
+  svg.editable [data-diagonal="nesw"]{cursor:nesw-resize}
+  .zone-handle{pointer-events:all}
+  .zone-label{pointer-events:none}
   .mapkeys{display:flex;gap:4px;position:absolute;bottom:5px;right:5px}
   .lock{position:absolute;top:4px;right:5px}
   .mapmessage{position:absolute;inset:35% 16px auto;text-align:center;pointer-events:none}
@@ -97,9 +163,13 @@ const style = `
   ha-icon{--mdc-icon-size:20px;vertical-align:middle}
   .cmd,.settings,.state,.status{padding:0 12px}
   .cmd{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 7px}
-  .transport{display:flex;gap:4px;align-items:center;min-width:133px}
+  .transport{display:grid;grid-template-columns:repeat(3,39px);gap:4px;align-items:center}
+  .transport [data-action=play],.transport [data-action=pause],.transport [data-action=resume]{grid-column:1;grid-row:1}
+  .transport [data-action=stop]{grid-column:2;grid-row:1}
+  .transport [data-action=return_to_base]{grid-column:3;grid-row:1}
   .method{font-weight:550;white-space:nowrap;font-size:13px;margin-right:2px}
-  .tools{display:flex;gap:4px;margin-left:auto}
+  .tools{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
+  .add-label{margin-left:3px;font-size:12px;white-space:nowrap}
   [data-action=play]:not(:disabled){border-color:var(--vm-accent);color:var(--vm-accent)}
   .settings{display:flex;flex-wrap:wrap;gap:6px 8px}
   label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--secondary-text-color,#bbb);flex:1;min-width:76px}
@@ -120,11 +190,11 @@ class VacuumManagerCard extends HTMLElement {
   constructor(){
     super();
     this.attachShadow({mode:'open'});
-    this._zones=[]; this._overrides={}; this._zoom=1; this._panMode=false;
+    this._zones=[]; this._selectedZone=-1; this._overrides={}; this._zoom=1; this._panMode=false;
     this._preview=''; this._stateNotice=''; this._generation=0;
     this.shadowRoot.innerHTML=`<style>${style}</style><ha-card>
       <div class="map">
-        <svg role="img" aria-label="Vacuum map. Drag on the map to select a cleanup zone." preserveAspectRatio="xMidYMid meet">
+        <svg role="img" aria-label="Vacuum map. Use Add Zone, then drag the box or a corner." preserveAspectRatio="xMidYMid meet">
           <image x="0" y="0" preserveAspectRatio="none"></image><g class="selections"></g>
         </svg>
         <div class="mapmessage" role="status">Waiting for map</div>
@@ -153,7 +223,7 @@ class VacuumManagerCard extends HTMLElement {
   static getStubConfig(){return {};}
   getCardSize(){return 8;}
   setConfig(config){
-    this._config=config; this._zones=[]; this._overrides={}; this._profile=-1; this._repeats=1;
+    this._config=config; this._zones=[]; this._selectedZone=-1; this._gesture=null; this._overrides={}; this._profile=-1; this._repeats=1;
     this._preview=''; this._stateNotice=''; this._ownedZone=false;
     this._render();
   }
@@ -221,7 +291,13 @@ class VacuumManagerCard extends HTMLElement {
     img.src=url.href;
   }
   _resetView(){if(!this._size)return;this._zoom=1;this._view={x:0,y:0,...this._size};this._setView();}
-  _setView(){const v=this._view;if(v)this._map.setAttribute('viewBox',`${v.x} ${v.y} ${v.w} ${v.h}`);}
+  _setView(){
+    const v=this._view;
+    if(!v)return;
+    // A gutter makes an overhanging edge/handle visible without changing pan limits.
+    const pad=(zoneEdgePadding(this._size)+Math.min(this._size.w,this._size.h)*.045)/this._zoom;
+    this._map.setAttribute('viewBox',`${v.x-pad} ${v.y-pad} ${v.w+2*pad} ${v.h+2*pad}`);
+  }
   _changeZoom(op){
     if(!this._size)return;
     this._gesture=null;
@@ -237,58 +313,96 @@ class VacuumManagerCard extends HTMLElement {
     v.x=Math.min(Math.max(0,v.x),this._size.w-v.w);
     v.y=Math.min(Math.max(0,v.y),this._size.h-v.h);
   }
-  _point(e,clamp=false){
-    const ctm=this._map.getScreenCTM(); if(!ctm)return null;
+  _point(e){
+    const ctm=this._map.getScreenCTM();if(!ctm)return null;
     const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(ctm.inverse());
-    const {w,h}=this._size;
-    if(!clamp&&(p.x<0||p.y<0||p.x>w||p.y>h))return null;
-    return {x:Math.max(0,Math.min(w,p.x)),y:Math.max(0,Math.min(h,p.y))};
+    return Number.isFinite(p.x)&&Number.isFinite(p.y)?p:null;
+  }
+  _canEditZones(){
+    return !!(this._size&&this._toRobot&&this._toMap&&this._ready()&&!this._imageError&&
+      !this._busy&&!this._expect&&ALLOWED.has(this._vac?.state));
+  }
+  _addZone(){
+    if(!this._canEditZones()||this._gesture||this._zones.length>=5)return;
+    try{
+      this._zones.push(addZoneInView(this._view,this._zones.length,this._toRobot,this._toMap,this._size));
+      this._selectedZone=this._zones.length-1;this._panMode=false;this._preview='';this._say('');
+    }catch(err){this._say(err.message,true);}
+    this._render();
   }
   _pointerDown(e){
-    if (!this._size||this._imageError||this._gesture||e.button!==0||!e.isPrimary) return;
-    if(!this._panMode&&(!this._toRobot||this._busy||this._expect||!ALLOWED.has(this._vac?.state)||this._zones.length>=5))return;
+    if(!this._size||this._imageError||this._gesture||e.button!==0||!e.isPrimary)return;
     const p=this._point(e);if(!p)return;
-    const matrix=this._map.getScreenCTM();
-    this._gesture={id:e.pointerId, a:p,b:p,pan:this._panMode,base:{...this._view},scale:matrix.a,sx:e.clientX,sy:e.clientY};
-    this._map.setPointerCapture(e.pointerId);this._draw();
+    if(this._panMode){
+      if(p.x<0||p.y<0||p.x>this._size.w||p.y>this._size.h)return;
+      this._gesture={id:e.pointerId,pan:true,base:{...this._view},scale:this._map.getScreenCTM().a,sx:e.clientX,sy:e.clientY};
+    }else{
+      const hit=e.target.closest('[data-zone]');
+      if(!hit||!this._canEditZones())return;
+      const index=Number(hit.dataset.zone), base=this._zones[index];
+      if(!base)return;
+      this._selectedZone=index;
+      this._gesture={id:e.pointerId,index,base,draft:base,anchor:this._toRobot(p),
+        corner:hit.dataset.corner===undefined?null:Number(hit.dataset.corner)};
+    }
+    e.preventDefault();this._map.setPointerCapture(e.pointerId);this._draw();
+  }
+  _zoneDragAt(e,g){
+    const p=this._point(e);
+    if(!p)return g.draft;
+    const robot=this._toRobot(p);
+    return dragZone(g.base,{x:robot.x-g.anchor.x,y:robot.y-g.anchor.y},g.corner,this._toMap,this._size);
   }
   _pointerMove(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     if(g.pan){
       this._view={...g.base,x:g.base.x-(e.clientX-g.sx)/g.scale,y:g.base.y-(e.clientY-g.sy)/g.scale};
-      this._boundView();this._setView();
-    }else{g.b=this._point(e,true)||g.b;this._draw();}
+      this._boundView();this._setView();this._draw();
+    }else if(this._canEditZones()&&this._zones[g.index]===g.base){g.draft=this._zoneDragAt(e,g);this._draw();}
   }
   _pointerUp(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     this._gesture=null;
-    if(!g.pan && this._toRobot && ALLOWED.has(this._vac?.state) && !this._busy && !this._expect && !this._imageError){
-      const p=this._point(e,true)||g.b;
-      if(Math.abs(p.x-g.a.x)>=2&&Math.abs(p.y-g.a.y)>=2){
-        try{this._zones.push(zoneFromPixels(g.a,p,this._toRobot,this._toMap,this._size));this._preview='';this._say('');}
-        catch(err){this._say(err.message,true);}
-      }
+    if(!g.pan&&this._canEditZones()&&this._zones[g.index]===g.base){
+      const zone=this._zoneDragAt(e,g);
+      if(zone.some((value,i)=>value!==g.base[i])){this._zones[g.index]=zone;this._preview='';this._say('');}
     }
     this._render();
   }
   _draw(){
     this._overlay.replaceChildren();
     if(!this._size||!this._toMap)return;
+    const editing=!this._panMode&&this._canEditZones();
+    const selected=this._zones[this._selectedZone]?this._selectedZone:this._zones.length-1;
+    const g=this._gesture;
+    const shapes=[], labels=[], handles=[];
     for(const [i,z] of this._zones.entries()){
-      const ps=corners(z).map(this._toMap), shape=svg('polygon'), label=svg('text');
-      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));shape.setAttribute('fill','#40b6ff4d');
-      shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width','2');shape.setAttribute('vector-effect','non-scaling-stroke');
-      this._overlay.append(shape);
+      const ps=corners(g&&!g.pan&&g.index===i&&editing&&g.base===z?g.draft:z).map(this._toMap);
+      const shape=svg('polygon'), label=svg('text');
+      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));shape.setAttribute('fill',i===selected?'#40b6ff66':'#40b6ff40');
+      shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width',i===selected?'2.5':'1.5');shape.setAttribute('vector-effect','non-scaling-stroke');
+      shape.dataset.zone=String(i);shapes.push(shape);
+      label.setAttribute('class','zone-label');
       label.setAttribute('x',ps.reduce((n,p)=>n+p.x,0)/4);label.setAttribute('y',ps.reduce((n,p)=>n+p.y,0)/4);
       label.setAttribute('text-anchor','middle');label.setAttribute('dominant-baseline','central');
       label.setAttribute('fill','white');label.setAttribute('stroke','#123');label.setAttribute('paint-order','stroke fill');
-      label.setAttribute('font-size',Math.max(9,this._size.w/40));label.textContent=String(i+1);this._overlay.append(label);
+      label.setAttribute('font-size',Math.max(9,this._size.w/40));label.textContent=String(i+1);labels.push(label);
+      if(editing&&i===selected){
+        const scale=Math.abs(this._map.getScreenCTM()?.a||1);
+        const spacing=Math.min(...ps.map((p,j)=>Math.hypot(p.x-ps[(j+1)%4].x,p.y-ps[(j+1)%4].y)));
+        const radius=Math.min(13/scale,spacing/4);
+        for(const [corner,p] of ps.entries()){
+          const handle=svg('circle'), opposite=ps[(corner+2)%4];
+          handle.dataset.zone=String(i);handle.dataset.corner=String(corner);
+          handle.dataset.diagonal=(opposite.x-p.x)*(opposite.y-p.y)>=0?'nwse':'nesw';
+          for(const [k,v] of Object.entries({class:'zone-handle',cx:p.x,cy:p.y,r:radius,fill:'transparent'}))handle.setAttribute(k,v);
+          const dot=svg('circle');
+          for(const [k,v] of Object.entries({cx:p.x,cy:p.y,r:Math.min(5.5/scale,radius),fill:'#e5f8ff',stroke:'#126386','stroke-width':1.5,'pointer-events':'none','vector-effect':'non-scaling-stroke'}))dot.setAttribute(k,v);
+          handles.push(handle,dot);
+        }
+      }
     }
-    if(this._gesture&&!this._gesture.pan){
-      const {a,b}=this._gesture,r=svg('rect');
-      for(const [k,v] of Object.entries({x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(a.x-b.x),height:Math.abs(a.y-b.y),fill:'#43baff24',stroke:'#87ddff','stroke-dasharray':'4 3','vector-effect':'non-scaling-stroke'}))r.setAttribute(k,v);
-      this._overlay.append(r);
-    }
+    this._overlay.append(...shapes,...labels,...handles);
   }
   _guard(){
     if(!this._ready()) return 'Card and integration builds do not match.';
@@ -347,6 +461,9 @@ class VacuumManagerCard extends HTMLElement {
   _decorate(b,action,label){
     const title=label||LABELS[action];b.title=title;b.setAttribute('aria-label',title);
     const icon=document.createElement('ha-icon');icon.setAttribute('icon',`mdi:${ICONS[action]}`);b.replaceChildren(icon);
+    if(action==='add'){
+      const text=document.createElement('span');text.className='add-label';text.textContent='Add Zone';b.append(text);
+    }
   }
   _show(node,text){if(node.textContent!==text)node.textContent=text;}
   _render(){
@@ -366,16 +483,15 @@ class VacuumManagerCard extends HTMLElement {
     const error=this._infoError||this._imageError||(!this._size?'Waiting for map':'');
     const mapMessage=this._q('.mapmessage'); this._show(mapMessage,error);mapMessage.hidden=!error;
     const lock=this._q('.lock');
-    if(lock._mode!==this._panMode){lock._mode=this._panMode;this._decorate(lock,this._panMode?'draw':'pan',this._panMode?'Switch to drawing zones':'Unlock map for panning');lock.setAttribute('aria-pressed',String(this._panMode));}
+    if(lock._mode!==this._panMode){lock._mode=this._panMode;this._decorate(lock,this._panMode?'draw':'pan',this._panMode?'Switch to editing zones':'Unlock map for panning');lock.setAttribute('aria-pressed',String(this._panMode));}
     this._map.classList.toggle('pan',this._panMode);
-    this._map.classList.toggle('disabled',!this._panMode&&!ALLOWED.has(state));
-    let transport=transportFor(state);
-    if(!transport.length) transport=['play'];
+    this._map.classList.toggle('editable',!this._panMode&&this._canEditZones());
+    const transport=transportFor(state);
     this._renderButtons(this._q('.transport'),transport.map(action=>[action,
-      !!this._busy || (action==='play' ? (!ALLOWED.has(state)||!this._toRobot||!this._zones.length||!this._ready()||(!this._dry&&!!this._guard())||!!this._expect||!!this._imageError) :
-      this._dry||!this._ready()||(action==='resume'&&(!this._ownedZone||!!this._guard()))),
+      !!this._busy || (action==='play' ? (!ALLOWED.has(state)||!this._toRobot||!this._zones.length||!!this._gesture||!this._ready()||(!this._dry&&!!this._guard())||!!this._expect||!!this._imageError) :
+      this._dry||!this._ready()||!transportAllowed(state,action)||(action==='resume'&&(!this._ownedZone||!!this._guard()))),
       action==='play'&&this._dry?'Preview zone command':undefined]));
-    this._renderButtons(this._q('.tools'),[['locate',this._dry||!available(this._vac)||!this._ready()||!!this._busy],['undo',!this._zones.length||!!this._busy],['clear',!this._zones.length||!!this._busy]]);
+    this._renderButtons(this._q('.tools'),[['add',!this._canEditZones()||this._zones.length>=5],['locate',this._dry||!available(this._vac)||!this._ready()||!!this._busy],['undo',!this._zones.length||!!this._busy],['clear',!this._zones.length||!!this._busy]]);
     this._renderSettings();
     const battery=this._state('battery');
     const pct=available(battery)?battery.state:this._vac?.attributes?.battery_level;
@@ -383,7 +499,7 @@ class VacuumManagerCard extends HTMLElement {
     const stateLabel=state[0].toUpperCase()+state.slice(1);
     this._show(this._q('.state'),`${stateLabel}${pct!=null?` · ${pct}%`:''}${state==='cleaning'&&available(progress)?` · ${progress.state}% cleaned`:''} · ${this._zones.length} zone${this._zones.length===1?'':'s'}${this._dry?' · Preview only':''}`);
     const status=this._q('.status'); const guard=!this._dry&&this._ready()?this._guard():'';
-    this._show(status,this._stateNotice||this._infoError||(this._info&&!this._ready()?'Version mismatch. Reload the matching card.':guard)||(!this._toRobot?'Map view only. Add calibration in Vacuum Manager settings.':this._panMode?'Drag to pan. Lock the map to draw cleanup zones.':'Drag to select an area.'));
+    this._show(status,this._stateNotice||this._infoError||(this._info&&!this._ready()?'Version mismatch. Reload the matching card.':guard)||(!this._toRobot?'Map view only. Add calibration in Vacuum Manager settings.':this._panMode?'Drag to pan. Lock the map to edit zones.':this._zones.length?'Drag a zone to move it or a corner to resize.':'Press Add Zone to place a cleaning box.'));
     status.classList.toggle('error',!!(this._noticeError||guard||this._infoError||this._info&&!this._ready()));
     this._renderTiles();
     const hash=c=>c?.slice(0,12)||'—';
@@ -411,7 +527,9 @@ class VacuumManagerCard extends HTMLElement {
   _buttonClick(e){
     const b=e.target.closest('button');if(!b||b.disabled)return;
     const a=b.dataset.action;
+    if(a==='add'){this._addZone();return;}
     if(a==='undo'||a==='clear'){
+      this._gesture=null;
       if(a==='undo')this._zones.pop();else this._zones=[];
       this._preview='';this._say('');this._render();return;
     }
@@ -454,7 +572,7 @@ class VacuumManagerCard extends HTMLElement {
     }
   }
   async _clean(){
-    if(this._busy||this._expect||!this._ready()||!this._toRobot||this._imageError||!ALLOWED.has(this._vac?.state))return;
+    if(this._busy||this._gesture||this._expect||!this._ready()||!this._toRobot||this._imageError||!ALLOWED.has(this._vac?.state))return;
     let plan, payload;
     try{payload=zonePayload(this._zones,this._repeats);plan=this._settingsPlan();}
     catch(err){this._say(err.message,true);this._render();return;}
@@ -484,12 +602,12 @@ class VacuumManagerCard extends HTMLElement {
   async _transport(action){
     if(this._busy||this._dry||!this._ready()||!available(this._vac))return;
     const state=this._vac.state;
-    if(action!=='locate'&&!transportFor(state).includes(action))return;
+    if(action!=='locate'&&!transportAllowed(state,action))return;
     if(action==='resume'&&(!this._ownedZone||!!this._guard()))return;
     this._busy=true;this._render();
     try{
       await this._readBackForWrite();
-      if(!available(this._vac)||(action!=='locate'&&!transportFor(this._vac.state).includes(action)))throw new Error('Vacuum state changed; try again.');
+      if(!available(this._vac)||(action!=='locate'&&!transportAllowed(this._vac.state,action)))throw new Error('Vacuum state changed; try again.');
       if(action==='resume'&&(!this._ownedZone||this._guard()))throw new Error('The paused zone is not confirmed.');
       if(action==='resume')await this._call('vacuum','send_command',{command:'resume_zoned_clean'});
       else await this._call('vacuum',action);
