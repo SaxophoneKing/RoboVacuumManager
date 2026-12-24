@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {chooseCalibration,zoneFromPixels,transportFor,transportAllowed,zoneEdgePadding,validZone,addZoneInView,dragZone,corners} from '../frontend/geometry.mjs';
+import {chooseCalibration,zoneFromPixels,transportFor,transportAllowed,zoneEdgePadding,validZone,addZoneInView,prepareZoneDrag,corners} from '../frontend/geometry.mjs';
 
 const pairs=[[10,20],[90,20],[10,80]].map(([x,y])=>({map:{x,y},vacuum:{x:x*10,y:1000-y*10}}));
 
@@ -80,6 +80,7 @@ test('zone resume never uses generic vacuum.start',async ()=>{
 
 const mapSize={w:100,h:100};
 const {toMap,toRobot}=chooseCalibration(pairs,[]);
+const dragZone=(zone,delta,corner,map,size)=>prepareZoneDrag(zone,corner,map,size)(delta);
 
 test('zones may overshoot the image by the bounded margin but must overlap it',()=>{
   assert.equal(zoneEdgePadding(mapSize),10);
@@ -115,18 +116,44 @@ test('moving and resizing keeps the exact robot rectangle within the permitted e
   assert.deepEqual(dragZone(zone,{x:999,y:999},0,toMap,mapSize),[350,550,400,600]);
 });
 
+test('an extreme drag on one axis does not limit growth on the other axis',()=>{
+  const zone=[100,300,1050,600], resize=prepareZoneDrag(zone,2,toMap,mapSize);
+  assert.deepEqual(resize({x:12000,y:200}),[100,300,1100,800]);
+  assert.deepEqual(resize({x:12000,y:470}),[100,300,1100,1070]);
+  assert.deepEqual(resize({x:12000,y:3800}),[100,300,1100,1100]);
+  const move=prepareZoneDrag([100,300,400,600],null,toMap,mapSize);
+  assert.deepEqual(move({x:-12000,y:400}),[-100,700,200,1000]);
+});
+
+test('large diagonal resizes on a rotated map hold the opposite corner and stay valid',()=>{
+  const rotated=({x,y})=>({x:0.095*x+0.015*y,y:100+0.015*x-0.095*y});
+  const base=[300,330,650,670], resize=prepareZoneDrag(base,2,rotated,mapSize);
+  let last=base;
+  for(let d=0;d<=500;d+=5){
+    const edited=resize({x:900,y:d},last);
+    assert.deepEqual(edited.slice(0,2),base.slice(0,2));
+    assert.ok(edited[2]-edited[0]>=350 && edited[3]-edited[1]>=340);
+    assert.ok(validZone(edited,rotated,mapSize));
+    if(d)assert.ok(Math.hypot(edited[2]-last[2],edited[3]-last[3])<=7);
+    last=edited;
+  }
+  assert.ok(last[2]>850 && last[3]>950);
+});
+
 test('zone tool flow: empty drag does nothing; add, move, resize and preview do not write',async()=>{
   const {card,calls}=fixture();card._zones=[];
-  card._map={setPointerCapture:()=>{}};card._draw=()=>{};
-  card._point=e=>({x:e.clientX,y:e.clientY});
+  let screenScale=1;
+  card._map={setPointerCapture:()=>{},getScreenCTM:()=>({a:screenScale,inverse:()=>1/screenScale})};
+  card._draw=()=>{};
+  card._point=(e,inverse)=>({x:e.clientX*inverse,y:e.clientY*inverse});
   const event=(x,y,zone,corner)=>({clientX:x,clientY:y,button:0,isPrimary:true,pointerId:1,preventDefault(){},
     target:{closest:()=>zone===undefined?null:{dataset:{zone,corner}}}});
   card._pointerDown(event(15,15));card._pointerUp(event(20,20));assert.equal(card._zones.length,0);
   card._addZone();card._addZone();assert.equal(card._selectedZone,1);
-  card._pointerDown(event(50,50,'0'));card._pointerMove(event(10,50));
+  card._pointerDown(event(50,50,'0'));screenScale=2;card._pointerMove(event(10,50));
   assert.equal(card._zones[0][0],330); // committed rectangle is unchanged until pointer-up
-  card._pointerUp(event(10,50));assert.equal(card._zones[0][0],-70);
-  card._pointerDown(event(27,67,'0','1'));card._pointerUp(event(32,67));
+  card._pointerUp(event(90,10));assert.equal(card._zones[0][0],-70); // release coordinates differ from the displayed draft
+  card._pointerDown(event(54,134,'0','1'));card._pointerMove(event(64,134));card._pointerUp(event(4,30));
   assert.deepEqual(card._zones[0],[-70,330,320,670]);
   await card._clean();
   assert.deepEqual(JSON.parse(card._preview).data.params,card._zones.map(zone=>[...zone,1]));
@@ -162,5 +189,25 @@ test('the zone polygon and all four handles use the exact rectangle in the previ
     const handles=card._overlay.children.filter(el=>el.attrs.class==='zone-handle');
     assert.equal(handles.length,4);
     assert.deepEqual(handles.map(el=>({x:Number(el.attrs.cx),y:Number(el.attrs.cy)})),points);
+  }finally{delete globalThis.document;}
+});
+
+
+test('Home Assistant state redraws keep the active zone shell and handles mounted',()=>{
+  const {card}=fixture();
+  function element(){return {attrs:{},dataset:{},children:[],setAttribute(k,v){this.attrs[k]=String(v);},
+    append(...items){this.children.push(...items);},replaceChildren(){this.children=[];}};}
+  globalThis.document={createElementNS:element};
+  try{
+    card._overlay=element();card._map={getScreenCTM:()=>({a:1})};
+    const base=card._zones[0], draft=[150,300,450,700];
+    card._draw();const initial=[...card._overlay.children];
+    card._gesture={id:1,index:0,base,draft};card._draw();
+    const [polygon]=card._overlay.children;
+    assert.equal(polygon.attrs.points,corners(draft).map(card._toMap).map(p=>`${p.x},${p.y}`).join(' '));
+    initial.forEach((el,i)=>assert.equal(card._overlay.children[i],el));
+    card._gesture=null;card._draw(); // cancel restores the original box, not the draft
+    assert.equal(polygon.attrs.points,corners(base).map(card._toMap).map(p=>`${p.x},${p.y}`).join(' '));
+    assert.deepEqual(card._zones,[base]);
   }finally{delete globalThis.document;}
 });
