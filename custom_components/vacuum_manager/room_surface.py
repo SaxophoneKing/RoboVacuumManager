@@ -5,7 +5,7 @@ import math
 from statistics import median
 
 from shapely import STRtree, intersection, line_merge, normalize, polygonize, set_precision, union_all
-from shapely.geometry import LineString, MultiLineString, Point
+from shapely.geometry import LineString, MultiLineString, Point, box
 from shapely.ops import nearest_points, substring
 
 from .room_coverage import _GRID, _cut, _join, _polygons
@@ -130,7 +130,7 @@ def _sustained(points, line, cell):
     """Require a run of residuals, not just a spike or a staircase corner."""
     run = 0
     for p in points:
-        run = run+1 if line.distance(Point(p)) > 1.35 * cell else 0
+        run = run+1 if line.distance(p if isinstance(p, Point) else Point(p)) > 1.35 * cell else 0
         if run >= max(4, math.ceil(.12 * len(points))):
             return True
     return False
@@ -138,7 +138,7 @@ def _sustained(points, line, cell):
 
 def _fit(raw, cell, mode, corners):
     count = math.ceil(raw.length / cell)
-    if not 5 <= count <= _MAX_SAMPLES:
+    if not 3 <= count <= _MAX_SAMPLES:
         return None, mode
     points = [raw.interpolate(i / count, normalized=True).coords[0] for i in range(count + 1)]
     if mode == 'straight':
@@ -174,30 +174,81 @@ def _valid_path(coords, old, cell, shape, *, minimum_move=True):
     return line
 
 
-def _anchors(old, fitted, footprint, pair, cell, shape):
-    """Move exterior joins only; interior junctions remain fixed."""
+def _join_windows(old, rim, protected, cell):
+    """Define the two local attachment sites before fitting the transition."""
+    for p in (old.coords[0], old.coords[-1]):
+        origin = Point(p)
+        if rim.is_empty or rim.distance(origin) > 2*_GRID or (
+                not protected.is_empty and protected.distance(origin) <= 2*_GRID):
+            yield origin, ()  # Interior or third-room junction: never slide.
+            continue
+        reach = 6*cell
+        local = intersection(rim, box(p[0]-reach, p[1]-reach, p[0]+reach, p[1]+reach), grid_size=_GRID)
+        yield origin, tuple(line for line in _lines(line_merge(local)) if line.distance(origin) <= 2*_GRID)
+
+
+def _hit_points(geom):
+    if geom.is_empty:
+        return
+    if geom.geom_type == 'Point':
+        yield geom
+    elif hasattr(geom, 'geoms'):
+        for part in geom.geoms:
+            yield from _hit_points(part)
+
+
+def _wall_hits(ray, window, cell):
+    origin, edges = window
+    pts = (p for edge in edges for p in _hit_points(intersection(ray, edge, grid_size=_GRID)))
+    return sorted({p.coords[0] for p in pts if p.distance(origin) <= 6*cell},
+                  key=lambda p: (math.dist(p, origin.coords[0]), p))
+
+
+def _straight_path(old, fitted, windows, pair, samples, cell, relaxed, joins_ok):
+    """Intersect one line with both join sites; try nearby parallel fits if needed."""
+    a, b = fitted.coords
+    n = fitted.length
+    if n <= _GRID:
+        return None
+    ux, uy = (b[0]-a[0])/n, (b[1]-a[1])/n
+    reach = 2*old.length+16*cell
+    ranked = {}
+    for shift in (0, -.25, .25, -.5, .5, -1, 1):
+        x, y = a[0]-shift*cell*uy, a[1]+shift*cell*ux
+        axis = LineString([(x-reach*ux, y-reach*uy), (x+reach*ux, y+reach*uy)])
+        starts, ends = [(_wall_hits(axis, window, cell) or [window[0].coords[0]])[:3] for window in windows]
+        for start in starts:
+            for end in ends:
+                if (start, end) in ranked:
+                    continue
+                candidate = _valid_path([start, end], old, cell, pair, minimum_move=False)
+                if candidate is not None and not _sustained(samples, candidate, relaxed*cell):
+                    distances = sorted(candidate.distance(p) for p in samples)
+                    score = distances[len(distances)//2] + .35*distances[int(len(distances)*.8)]
+                    ranked[start, end] = (score, abs(shift), candidate)
+    for _, _, candidate in sorted(ranked.values(), key=lambda result: result[:2]):
+        if joins_ok(candidate):
+            return candidate
+    return None
+
+
+def _anchors(old, fitted, windows, cell, shape):
+    """Attach nonstraight fits to the same local sites as straight fits."""
     coords = list(fitted.coords)
     start, end = old.coords[0], old.coords[-1]
     if math.dist(start, coords[0]) + math.dist(end, coords[-1]) > math.dist(start, coords[-1]) + math.dist(end, coords[0]):
         coords.reverse()
-    rim = intersection(pair.boundary, footprint.boundary, grid_size=_GRID)
     anchors = []
-    for p, at, inward in ((start, coords[0], coords[1]), (end, coords[-1], coords[-2])):
-        anchor = None
-        if (not rim.is_empty and rim.distance(Point(p)) < _GRID * 4
-                and (shape == "straight" or math.dist(at, p) <= 7*cell)):
-            dx, dy = (x-y for x, y in zip(at, inward))
-            size = math.hypot(dx, dy)
-            if size:
-                ux, uy = dx/size, dy/size
-                reach = old.length + 8*cell if shape == 'straight' else 8*cell
-                ray = LineString([(at[0]-ux*3*cell, at[1]-uy*3*cell), (at[0]+ux*reach, at[1]+uy*reach)])
-                hits = intersection(ray, rim)
-                hits = [hits] if hits.geom_type == 'Point' else list(getattr(hits, 'geoms', ()))
-                hits = [q for q in hits if q.geom_type == 'Point' and q.distance(Point(p)) <= 5*cell]
-                if hits:
-                    anchor = min(hits, key=lambda q: q.distance(Point(p))).coords[0]
-        anchors.append(anchor or p)
+    for window, at, inward in zip(windows, (coords[0], coords[-1]), (coords[1], coords[-2]), strict=True):
+        origin, edges = window
+        dx, dy = (x-y for x, y in zip(at, inward))
+        size = math.hypot(dx, dy)
+        hits = []
+        if size and edges and origin.distance(Point(at)) <= 8*cell:
+            ux, uy = dx/size, dy/size
+            ray = LineString([(at[0]-ux*3*cell, at[1]-uy*3*cell), (at[0]+ux*9*cell, at[1]+uy*9*cell)])
+            hits = _wall_hits(ray, window, cell)
+        anchors.append(hits[0] if hits else origin.coords[0])
     if shape == 'curve':
         first, last = [(a[0]-b[0], a[1]-b[1]) for a, b in zip(anchors, (coords[0], coords[-1]))]
         # Linear displacement of the cubic samples keeps one continuous curve.
@@ -210,30 +261,48 @@ def _scan_matches(old, nearby, cell, picked):
     """Detect first, fit later; a map pick can select a partial or ambiguous edge."""
     radius = (9 if picked is not None else 6) * cell
     clips = MultiLineString(list(_lines(intersection(nearby, old.buffer(radius)))))
+    chord = LineString([old.coords[0], old.coords[-1]])
     for edge in _lines(line_merge(clips)):
-        if edge.is_ring or edge.length < 5 * cell or (picked is not None and edge.distance(picked) > 3*cell):
+        if (edge.is_ring or edge.length < 3*cell
+                or (picked is not None and edge.distance(picked) > 3*cell)):
             continue
         ends = [edge.project(Point(p)) for p in (old.coords[0], old.coords[-1])]
-        if abs(ends[1]-ends[0]) < max(5*cell, (.25 if picked is not None else .60)*old.length):
+        if abs(ends[1]-ends[0]) < 3*cell:
             continue
         raw = substring(edge, *ends)
         if raw.length > old.length*1.85 or (picked is not None and raw.distance(picked) > 3*cell):
             continue
-        progress = [old.project(raw.interpolate(t/12, normalized=True)) for t in range(13)]
+        samples = [raw.interpolate(t/12, normalized=True) for t in range(13)]
+        progress = [old.project(p) for p in samples]
         span = progress[-1]-progress[0]
-        if (span < max(3.5*cell, (.23 if picked is not None else .64)*old.length)
-                or span < .5*raw.length or any(b+1.25*cell < a for a, b in zip(progress, progress[1:]))):
+        gap = max(progress[0], old.length-progress[-1])
+        if (span >= max(3*cell, (.23 if picked is not None else .60)*old.length)
+                and span >= .5*raw.length and all(b+1.25*cell >= a for a, b in zip(progress, progress[1:]))
+                and (picked is not None or gap <= max(3*cell, .23*old.length))):
+            yield raw
             continue
-        if picked is None and max(progress[0], old.length-progress[-1]) > min(3*cell, .22*old.length):
+        # Allow a clear straight run to guide both joins even when the raster
+        # stops short or the old drawn boundary zigzags. Do not guess from a
+        # short fragment, a perpendicular crossing, or an off-center run.
+        if not chord.length:
             continue
-        yield raw
+        progress = [chord.project(p) for p in samples]
+        span = progress[-1]-progress[0]
+        gap = max(progress[0], chord.length-progress[-1])
+        if (span < max(3*cell, (.24 if picked is not None else .43)*chord.length, .57*raw.length)
+                or picked is None and gap > max(3*cell, .36*chord.length)
+                or any(b+cell < a for a, b in zip(progress, progress[1:]))):
+            continue
+        coords = [p.coords[0] for p in samples]
+        if not _sustained(coords, _straight(coords, cell), .8*cell):
+            yield raw
 
 
 def _serial(line):
     return [{'x': x, 'y': y} for x, y in line.coords]
 
 
-def _manual_path(points, old, footprint, pair, cell, mode, corners):
+def _manual_path(points, old, windows, pair, cell, mode, corners):
     need = {'straight': 2, 'curve': 3, 'angled': corners+2}.get(mode)
     if need != len(points):
         raise ValueError('Mark both endpoints and the requested corners or curve control.')
@@ -242,16 +311,18 @@ def _manual_path(points, old, footprint, pair, cell, mode, corners):
     if sum(math.dist(a, b) for a, b in zip(old_ends, (coords[-1], coords[0]))) < sum(
             math.dist(a, b) for a, b in zip(old_ends, (coords[0], coords[-1]))):
         coords.reverse()
-    rim = intersection(pair.boundary, footprint.boundary, grid_size=_GRID)
-    for i, anchor in ((0, old_ends[0]), (-1, old_ends[1])):
+    for i, (origin, edges) in zip((0, -1), windows, strict=True):
+        anchor = origin.coords[0]
         if math.dist(coords[i], anchor) > 5*cell:
             raise ValueError('Mark each endpoint closer to its original join.')
         p = Point(coords[i])
         snap = anchor
-        if not rim.is_empty and rim.distance(Point(anchor)) < _GRID*4 and rim.distance(p) <= 2*cell:
-            q = nearest_points(p, rim)[1]
-            if q.distance(Point(anchor)) <= 5*cell:
-                snap = q.coords[0]
+        if edges:
+            rim = min(edges, key=lambda edge: edge.distance(p))
+            if rim.distance(p) <= 2*cell:
+                q = nearest_points(p, rim)[1]
+                if q.distance(origin) <= 5*cell:
+                    snap = q.coords[0]
         coords[i] = snap
     if mode == 'curve':
         a, c, b = coords
@@ -271,12 +342,13 @@ def suggestions(footprint, displayed, *, picked=None, mode='auto', corners=1, ta
     emitted = 0
     segments = tuple(_lines(line_merge(edges))) if not manual else ()
     index = STRtree(segments)
+    rooms = STRtree([r.shape for r in displayed])
     for a, b in combinations(displayed, 2):
         if not a.area_id or not b.area_id or a.area_id == b.area_id or not a.shape.touches(b.shape):
             continue
         shared = line_merge(intersection(a.shape.boundary, b.shape.boundary, grid_size=_GRID))
         for seam in _lines(shared):
-            if (not (2 if manual else 5)*cell <= seam.length <= (_MAX_SAMPLES / 2)*cell
+            if (not (2 if manual else 3)*cell <= seam.length <= (_MAX_SAMPLES / 2)*cell
                     or seam.is_ring or not seam.is_simple):
                 continue
             old = normalize(seam)
@@ -293,7 +365,26 @@ def suggestions(footprint, displayed, *, picked=None, mode='auto', corners=1, ta
                     continue
                 if picked is not None:
                     matches.sort(key=lambda raw: (raw.distance(picked), raw.wkb))
+            if not matches:
+                continue
             pair = _join([a.shape, b.shape])
+            rim = intersection(pair.boundary, footprint.shape.boundary, grid_size=_GRID)
+            shared_rest = _cut(shared, old)
+            nearby_rooms = rooms.query(old.buffer(9*cell))
+            protected = union_all([shared_rest, *(
+                displayed[i].shape.boundary for i in nearby_rooms if displayed[i].id not in (a.id, b.id)
+            )], grid_size=_GRID)
+            windows = tuple(_join_windows(old, rim, protected, cell))
+
+            def joins_ok(candidate):
+                try:
+                    _rim_links(rim, old, candidate, protected, cell)
+                except ValueError:
+                    return False
+                # A replacement may join the outer boundary or another room at
+                # its ends, never cut along or hit it in the middle.
+                return _only_end_contacts(candidate, pair, shared_rest)
+
             for raw in matches:
                 key = sha256(repr((a.id, b.id, footprint.identity, None if manual else footprint.surface_id)).encode()
                              + old.wkb + (raw.wkb if raw is not None else b'')).hexdigest()
@@ -305,24 +396,31 @@ def suggestions(footprint, displayed, *, picked=None, mode='auto', corners=1, ta
                     yield hint
                 else:
                     if manual:
-                        proposed = _manual_path(points, old, footprint.shape, pair, cell, mode, corners)
+                        proposed = _manual_path(points, old, windows, pair, cell, mode, corners)
                         shape = mode
                     else:
                         fit, shape = _fit(raw, cell, mode, corners)
                         proposed = None
                         if fit is not None:
-                            path = _anchors(old, fit, footprint.shape, pair, cell, shape)
-                            candidate = _valid_path(path, old, cell, pair)
-                            if candidate is not None:
-                                samples = [raw.interpolate(i/24, normalized=True).coords[0] for i in range(25)]
-                                if not _sustained(samples, candidate, cell * (1.75 if mode == "straight" else 1)):
+                            samples = [raw.interpolate(i/24, normalized=True) for i in range(25)]
+                            if shape == 'straight':
+                                proposed = _straight_path(old, fit, windows, pair, samples, cell,
+                                                          1.75 if mode == 'straight' else 1, joins_ok)
+                                if proposed is None:
+                                    hint['reason'] = ('No straight move fits the transition at both existing joins. '
+                                                      'A wall or another room may limit where an endpoint can move.')
+                                elif old.hausdorff_distance(proposed) < .32*cell:
+                                    proposed = None
+                                    hint['reason'] = 'The shared boundary is already aligned within the scan resolution.'
+                            else:
+                                path = _anchors(old, fit, windows, cell, shape)
+                                candidate = _valid_path(path, old, cell, pair)
+                                if candidate is not None and joins_ok(candidate) and not _sustained(samples, candidate, cell):
                                     proposed = candidate
-                                elif shape == 'straight':
-                                    hint['reason'] = 'A straight fit cannot meet these joins without departing from the scan. Try another shape or draw it.'
-                            if proposed is not None and shape == 'angled' and any(
-                                    LineString([x,z]).distance(Point(y)) < .22*cell
-                                    for x,y,z in zip(path,path[1:],path[2:])):
-                                proposed = None
+                                if proposed is not None and shape == 'angled' and any(
+                                        LineString([x,z]).distance(Point(y)) < .22*cell
+                                        for x,y,z in zip(path,path[1:],path[2:])):
+                                    proposed = None
                     if proposed is not None:
                         hint.update(id=sha256(key.encode()+proposed.wkb+shape.encode()).hexdigest(),
                                     line=_serial(proposed), shape=shape)
@@ -335,30 +433,34 @@ def suggestions(footprint, displayed, *, picked=None, mode='auto', corners=1, ta
                     return
 
 
-def _rim_links(pair, footprint, old, new):
-    """Close moved endpoints using only the exterior shared with the footprint."""
+def _rim_links(rim, old, new, protected, cell):
+    """Find short wall paths linking moved endpoints without crossing another join."""
     links = []
-    rim = intersection(pair.boundary, footprint.boundary, grid_size=_GRID).buffer(4*_GRID)
-    rings = [ring for p in _polygons(pair) for ring in [p.exterior, *p.interiors]]
+    lines = tuple(_lines(line_merge(rim)))
     for a, b in zip((old.coords[0], old.coords[-1]), (new.coords[0], new.coords[-1])):
         if math.dist(a, b) <= _GRID:
             continue
         pa, pb = Point(a), Point(b)
         shorter = None
-        for ring in rings:
-            edge = LineString(ring)
-            if max(edge.distance(pa), edge.distance(pb)) > 4*_GRID:
+        for edge in lines:
+            if max(edge.distance(pa), edge.distance(pb)) > 3*_GRID:
                 continue
             lo, hi = sorted([edge.project(pa), edge.project(pb)])
-            path = substring(edge, lo, hi)
-            if hi-lo > edge.length/2:
+            choices = [substring(edge, lo, hi)]
+            if edge.is_ring:
                 one, two = substring(edge, hi, edge.length), substring(edge, 0, lo)
-                path = LineString([*one.coords, *list(two.coords)[1:]]) if one.geom_type == "LineString" else two
-            if path.geom_type == 'LineString' and rim.covers(path) and (shorter is None or path.length < shorter.length):
-                shorter = path
+                if one.geom_type == 'LineString' and two.geom_type == 'LineString':
+                    choices.append(LineString([*one.coords, *list(two.coords)[1:]]))
+                else:
+                    choices.append(one if one.geom_type == 'LineString' else two)
+            for path in choices:
+                if (path.geom_type != 'LineString' or path.length > 8*cell
+                        or not protected.is_empty and path.distance(protected) <= 2*_GRID):
+                    continue
+                if shorter is None or path.length < shorter.length:
+                    shorter = path
         if shorter is None:
-            raise ValueError('This alignment cannot move an interior join.')
-        # Link the exact grid endpoints as well (projection may round).
+            raise ValueError('A moved endpoint cannot reach its original join along the same wall without crossing another room boundary.')
         path = list(shorter.coords)
         if math.dist(a, path[0]) > math.dist(a, path[-1]):
             path.reverse()
@@ -366,12 +468,25 @@ def _rim_links(pair, footprint, old, new):
     return links
 
 
+def _only_end_contacts(line, pair, remaining):
+    contacts = intersection(line, union_all([pair.boundary, remaining], grid_size=_GRID), grid_size=_GRID)
+    ends = [Point(p).buffer(4*_GRID) for p in (line.coords[0], line.coords[-1])]
+    return all(end.intersects(contacts) for end in ends) and union_all(ends).covers(contacts)
+
+
 def transfer(footprint, a, b, hint, others):
     """Transfer the bounded faces between the two lines, without clipping intent."""
     old, new = [LineString([(p['x'], p['y']) for p in hint[key]]) for key in ('current', 'line')]
     # Node crossings so a wavering boundary can transfer area in both directions.
     pair = _join([a.shape, b.shape])
-    links = _rim_links(pair, footprint.shape, old, new)
+    shared = intersection(a.shape.boundary, b.shape.boundary, grid_size=_GRID)
+    remaining = _cut(shared, old)
+    rim = intersection(pair.boundary, footprint.shape.boundary, grid_size=_GRID)
+    cell = footprint.frame[-1]
+    padded = old.buffer(9*cell)
+    protected = union_all([remaining, *(r.shape.boundary for r in others
+                                         if r.shape.intersects(padded))], grid_size=_GRID)
+    links = _rim_links(rim, old, new, protected, cell)
     noded = union_all([old, new, *links], grid_size=_GRID)
     swept = _join(list(_polygons(polygonize(list(_lines(noded))))))
     if swept.is_empty:
@@ -379,11 +494,11 @@ def transfer(footprint, a, b, hint, others):
     if (_cut(swept, footprint.shape).area or _cut(swept, pair).area
             or intersection(a.shape, b.shape, grid_size=_GRID).area
             or any(intersection(swept, r.shape, grid_size=_GRID).area for r in others)):
-        raise ValueError('This alignment would change floor outside the two rooms. No draft changes were made.')
+        raise ValueError('The proposed seam would change floor outside the two rooms.')
+    if not _only_end_contacts(new, pair, remaining):
+        raise ValueError('The proposed seam touches a wall or another boundary between its endpoints.')
     # Build one noded subdivision, rather than editing two polygons with
     # independent overlay intersections at each old/new line crossing.
-    shared = intersection(a.shape.boundary, b.shape.boundary, grid_size=_GRID)
-    remaining = _cut(shared, old)
     network = union_all([pair.boundary, remaining, new], grid_size=_GRID)
     assigned = [[], []]
     for face in _polygons(polygonize(list(_lines(network)))):
@@ -406,10 +521,12 @@ def transfer(footprint, a, b, hint, others):
             or len(list(_polygons(s))) != len(list(_polygons(r.shape))) for s, r in zip(shapes, (a, b)))
             or _cut(joined, pair).area or _cut(pair, joined).area
             or intersection(*shapes, grid_size=_GRID).area):
-        raise ValueError('This alignment would change room topology or coverage. No draft changes were made.')
+        raise ValueError('The replacement would create a room fragment, an overlap, or an unassigned patch.')
     # Reject an inset strip that did not actually move the seam (e.g. a fit
     # sliding along an existing boundary) or introduced a second split.
     revised = intersection(shapes[0].boundary, shapes[1].boundary, grid_size=_GRID)
-    if not revised.buffer(_GRID * 4).covers(new):
-        raise ValueError('This alignment did not form a verified shared boundary.')
+    expected = union_all([remaining, new], grid_size=_GRID)
+    if (not revised.buffer(_GRID * 4).covers(expected)
+            or not expected.buffer(_GRID * 4).covers(revised)):
+        raise ValueError('The replacement did not form a single shared boundary at the selected joins, or changed another shared edge.')
     return shapes

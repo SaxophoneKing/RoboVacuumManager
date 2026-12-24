@@ -217,9 +217,103 @@ class SurfaceTests(unittest.TestCase):
         self.assertTrue(ops.surface_edit(fp, (a,b,c), areas, {}, hint['id'], **args)['can_publish'])
 
     def test_cannot_transfer_through_a_blocked_hole(self):
-        fp = S(shape=box(0, 0, 20, 40).difference(box(11, 19, 14, 21)))
+        fp = S(shape=box(0, 0, 20, 40).difference(box(11, 19, 14, 21)), frame=(4,))
         a, b = seam_rooms([(10, 0), (10, 40)], 20, 40)
         hint = {'current': [{'x':10,'y':0}, {'x':10,'y':40}], 'line': [
             {'x':10,'y':0}, {'x':15,'y':4}, {'x':15,'y':36}, {'x':10,'y':40}]}
         with self.assertRaisesRegex(ValueError, 'outside the two rooms'):
             surface.transfer(fp, a, b, hint, ())
+
+    def test_auto_extends_a_partial_noisy_threshold_to_both_stepped_walls(self):
+        fp = adapter.read_footprint(fixture(32, 28, [12]*28))
+        floor = box(8, 8, 120, 104).union(box(47, 0, 110, 8)).union(box(47, 104, 110, 112))
+        pts = [(42, 0), (44, 12), (49, 27), (45, 48), (53, 78), (43, 112)]
+        a, b = seam_rooms(pts, *fp.size)  # Saved outlines run past both wall joins.
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        for scan, picked in (([(51, 28), (51, 45), (52, 47), (51, 49), (51, 80)], None),
+                             ([(51, 2), (51, 110)], [51, 48]),
+                             ([(47, 28), (47, 80)], None)):
+            with self.subTest(scan=scan, picked=picked):
+                fp = replace(fp, shape=floor, surface=LineString(scan), surface_id='stepped-walls')
+                base = {'regions': [ops.serialize_region(r) for r in (a, b)], 'new_rooms': [],
+                        'surface_id': fp.surface_id, **({'surface_pick': picked} if picked else {})}
+                hint, = api._draft(fp, {**base, 'action': 'surface_find'}, areas, {})['suggestions']
+                self.assertEqual(hint['shape'], 'straight', hint.get('reason'))
+                self.assertEqual(len(hint['line']), 2)
+                self.assertEqual([p['y'] for p in (hint['current'][0], hint['current'][-1])], [8, 104])
+                self.assertEqual([p['y'] for p in hint['line']], [0, 112])
+                # The last fixture puts the scan axis on a tiny wall step;
+                # the fitter should find the nearby clear path, not trace the wall.
+                for p in hint['line']:
+                    self.assertAlmostEqual(p['x'], scan[0][0], delta=1.1)
+                result = api._draft(fp, {**base, 'action': 'surface_apply', 'surface_hint': hint['id'],
+                                         'surface_target': hint['target']}, areas, {})
+                self.assertTrue(result['can_publish'])
+                self.assertFalse(result['issues'])
+                publish_regions = [{'id': r['id'], 'area_id': r['area_id'], 'polygons': r['intent']}
+                                   for r in result['regions']]
+                saved, plans = api._publish_plan(fp, {**base, 'regions': publish_regions}, areas, {})
+                self.assertFalse(plans)
+                clipped = [ops.shape_of({'polygons': r['polygons']}, fp.size)[0] for r in result['regions']]
+                self.assertTrue(clipped[0].union(clipped[1]).equals(floor))
+                self.assertEqual(clipped[0].intersection(clipped[1]).area, 0)
+                seam = clipped[0].boundary.intersection(clipped[1].boundary)
+                line = LineString([(p['x'], p['y']) for p in hint['line']])
+                self.assertTrue(seam.equals(line))
+                for region, raw in zip(saved, (a, b), strict=True):
+                    shape = ops.shape_of(region, fp.size)[0]
+                    self.assertTrue(ops._polygon_cut(shape, floor).equals(ops._polygon_cut(raw.shape, floor)))
+
+    def test_auto_straight_keeps_third_room_junction_fixed(self):
+        fp = adapter.read_footprint(fixture(32, 28, [12]*28))
+        fp = replace(fp, surface=LineString([(48, 16), (48, 76)]), surface_id='near-third-room')
+        a, _ = seam_rooms([(53, 0), (52, 55), (54, 90), (53, 112)], *fp.size)
+        a = replace(a, shape=a.shape.intersection(box(0, 0, 128, 84)))
+        c = ops.Region('c', 'hall', box(0, 84, 128, 112))
+        b = ops.Region('b', 'dining', fp.shape.difference(a.shape.union(c.shape)))
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b, c)}
+        hint, = ops.surface_edit(fp, (a, b, c), areas, {})['suggestions']
+        self.assertEqual(hint['shape'], 'straight', hint.get('reason'))
+        self.assertEqual(len(hint['line']), 2)
+        self.assertNotEqual(hint['line'][0], hint['current'][0])
+        self.assertEqual(hint['line'][-1], hint['current'][-1])
+        result = ops.surface_edit(fp, (a, b, c), areas, {}, hint['id'], target=hint['target'])
+        self.assertTrue(result['can_publish'])
+        self.assertFalse(result['issues'])
+        self.assertEqual(result['regions'][-1]['intent'], ops.serialize_region(c)['polygons'])
+
+    def test_unmovable_joins_have_a_specific_preview_reason(self):
+        fp = adapter.read_footprint(fixture(32, 36, [15]*36))
+        fp = replace(fp, surface=LineString([(60, 36), (60, 108)]), surface_id='offset')
+        a = ops.Region('a', 'kitchen', box(0, 28, 44, 116))
+        b = ops.Region('b', 'dining', box(44, 28, 128, 116))
+        c = ops.Region('c', 'hall', box(0, 0, 128, 28))
+        d = ops.Region('d', 'entry', box(0, 116, 128, 144))
+        regions = (a, b, c, d)
+        areas = {r.area_id: S(name=r.area_id) for r in regions}
+        hint, = ops.surface_edit(fp, regions, areas, {})['suggestions']
+        self.assertNotIn('id', hint)
+        self.assertEqual(hint['line'], [])
+        self.assertIn('both existing joins', hint['reason'])
+
+    def test_aligned_seam_does_not_get_shifted_to_an_alternate_candidate(self):
+        fp = adapter.read_footprint(fixture(32, 28, [12]*28))
+        a, b = seam_rooms([(48, 0), (48, 112)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        hint, = ops.surface_edit(fp, (a, b), areas, {})['suggestions']
+        self.assertNotIn('id', hint)
+        self.assertIn('already aligned', hint['reason'])
+
+    def test_alignment_preserves_a_second_boundary_between_the_same_rooms(self):
+        fp = adapter.read_footprint(fixture(32, 28, [12]*28))
+        floor = fp.shape.difference(box(32, 48, 68, 64))
+        fp = replace(fp, shape=floor, surface=LineString([(48, 6), (48, 42)]), surface_id='one-join')
+        a, b = seam_rooms([(51, 0), (53, 28), (51, 48), (51, 112)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        hint, = ops.surface_edit(fp, (a, b), areas, {})['suggestions']
+        self.assertEqual(hint['line'], [{'x': 48, 'y': 0}, {'x': 48, 'y': 48}])
+        result = ops.surface_edit(fp, (a, b), areas, {}, hint['id'], target=hint['target'])
+        self.assertTrue(result['can_publish'])
+        views = [ops.shape_of({'polygons': r['polygons']}, fp.size)[0] for r in result['regions']]
+        shared = views[0].boundary.intersection(views[1].boundary)
+        self.assertTrue(shared.equals(MultiLineString([[(48, 0), (48, 48)], [(51, 64), (51, 112)]])))
