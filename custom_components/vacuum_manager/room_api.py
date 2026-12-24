@@ -1,5 +1,6 @@
 """Administrator-only editor API. This module never dispatches vacuum commands."""
 from asyncio import Lock
+from base64 import b64encode
 import hashlib
 import json
 import logging
@@ -8,13 +9,15 @@ import probatio as vol
 
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
-from homeassistant.helpers import area_registry as ar, entity_registry as er, floor_registry as fr
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er, floor_registry as fr
 from homeassistant.helpers.storage import Store
 
 from ._release import BUILD_ID
 from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_UID
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
-from .room_layout import validate_layout
+from .roborock_footprint import check_versions, read_footprint, select_active_map
+from .room_layout import shape_rings
+from .room_operations import check_publish, describe, request_regions, resolve, review_edit
 from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
@@ -25,6 +28,7 @@ def setup_room_api(hass):
     hass.data[_KEY] = (Store(hass, 1, _KEY), Lock())
     websocket_api.async_register_command(hass, get_room_layout)
     websocket_api.async_register_command(hass, save_room_layout)
+    websocket_api.async_register_command(hass, edit_room_layout)
 
 
 def _context(hass, connection):
@@ -60,7 +64,7 @@ def _context(hass, connection):
               for rec in calibration] if _coordinates_valid(calibration) else None
     # Only local, stable map identity goes into storage. Never store image URLs, tokens or image bytes.
     signature = hashlib.sha256(json.dumps([vacuum_uid, image_uid, active, points], separators=(",", ":")).encode()).hexdigest()
-    return {"signature": signature, "map_entity": image, "active_map": active}
+    return {"legacy_signature": signature, "map_entity": image, "active_map": active}, selected, image_uid
 
 
 def _choices(hass):
@@ -76,6 +80,93 @@ def _result(hass, context, layout):
             "floors": [{"id": f.floor_id, "name": f.name} for f in floors.values()]}
 
 
+def _current(hass, selected, image_uid):
+    config = hass.config_entries.async_get_entry(selected.config_entry_id) if selected.config_entry_id else None
+    device = dr.async_get(hass).async_get(selected.device_id)
+    if (not config or config.domain != UPSTREAM or not device
+            or config.entry_id not in device.config_entries):
+        raise ValueError("The configured Roborock device or configuration is no longer available.")
+    return select_active_map(getattr(config, "runtime_data", None), device.identifiers, image_uid)
+
+
+def _read(content):
+    check_versions()
+    return read_footprint(content)
+
+
+def _source(hass, snapshot):
+    flag, content = _current(hass, snapshot["selected"], snapshot["image_uid"])
+    if flag != snapshot["flag"] or content is not snapshot["content"]:
+        raise ValueError("The robot map updated during this edit. Retry or reload the room editor.")
+
+
+async def _snapshot(hass, context, selected, image_uid):
+    flag, content = _current(hass, selected, image_uid)
+    fp = await hass.async_add_executor_job(_read, content)
+    signature = hashlib.sha256(json.dumps([selected.config_entry_id, selected.unique_id, image_uid, flag, *fp.frame],
+                                          separators=(",", ":")).encode()).hexdigest()
+    result = {"selected": selected, "image_uid": image_uid, "flag": flag,
+              "content": content, "footprint": fp, "context": {**context, "signature": signature}}
+    _source(hass, result)
+    return result
+
+
+def _binding_valid(snapshot, old, msg):
+    fp = snapshot["footprint"]
+    ctx = snapshot["context"]
+    if msg["signature"] != ctx["signature"] or msg["footprint"] != fp.identity:
+        raise ValueError("The robot map or traversable footprint changed. Reload before continuing.")
+    if msg["revision"] != old.get("revision", 0):
+        raise ValueError("Someone published a newer layout. Reload before continuing.")
+    if old and not _same_frame(snapshot, old) and not msg.get("replace_layout"):
+        raise ValueError("The saved layout is bound to another map or transform. Start a replacement draft first.")
+
+
+def _same_frame(snapshot, layout):
+    ctx = snapshot["context"]
+    signature = ctx["signature"] if layout.get("schema") == 2 else ctx["legacy_signature"]
+    return layout.get("signature") == signature and layout.get("size") == list(snapshot["footprint"].size)
+
+
+def _draft(fp, msg, areas, floors):
+    action = msg["action"]
+    regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors,
+                                     keep_unused_plans=action == "resolve")
+    if action == "analyze":
+        return describe(fp, regions, areas, plans)
+    if action == "resolve":
+        return resolve(fp, regions, plans, areas, msg.get("issue"), msg.get("target_region"),
+                       msg.get("target_area"), msg.get("new_id"))
+    if action in ("divide", "merge"):
+        return {"parts": review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))}
+    raise ValueError("Unknown room draft action.")
+
+
+def _initial_view(fp, layout, stale, areas, floors):
+    regions, plans = request_regions(fp.size, [] if stale or not layout else layout["regions"], [], areas, floors,
+                                     allow_missing=True)
+    coverage = describe(fp, regions, areas, plans)
+    return {"size": list(fp.size), "identity": fp.identity, "unresolved": fp.unresolved,
+            "scan": fp.scan, "unknown": fp.unknown,
+            "image": b64encode(fp.png).decode("ascii"), "outline": shape_rings(fp.shape), **coverage}
+
+
+def _publish_plan(fp, msg, areas, floors):
+    regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors)
+    verified = check_publish(fp, regions)
+    used = {r["area_id"] for r in verified}
+    return verified, {key: val for key, val in plans.items() if key in used}
+
+
+def _send_error(connection, msg, error):
+    if not isinstance(error, ValueError):
+        # Upstream exceptions may contain device details or raw bytes; never
+        # expose them in the editor or add them to HA's logs from this path.
+        _LOGGER.warning("Room editor operation failed (%s)", type(error).__name__)
+    connection.send_error(msg["id"], "invalid_layout", str(error) if isinstance(error, ValueError)
+                          else "The room editor could not verify this operation. Check the Home Assistant log.")
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/get"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -84,22 +175,65 @@ async def get_room_layout(hass, connection, msg):
     try:
         async with lock:
             layout = await store.async_load()
-            result = _result(hass, _context(hass, connection), layout)
-    except ValueError as err:
-        connection.send_error(msg["id"], "invalid_layout", str(err))
+            context, selected, image_uid = _context(hass, connection)
+            result = _result(hass, context, layout)
+            try:
+                snapshot = await _snapshot(hass, context, selected, image_uid)
+                stale = bool(layout and not _same_frame(snapshot, layout))
+                areas, floors = _choices(hass)
+                view = await hass.async_add_executor_job(_initial_view, snapshot["footprint"], layout, stale, areas, floors)
+                _source(hass, snapshot)
+                result.update(snapshot["context"], source=view, stale=stale)
+            except ValueError as err:
+                result.update(source=None, source_error=str(err))
+    except Exception as err:
+        _send_error(connection, msg, err)
         return
     connection.send_result(msg["id"], result)
 
 
-@websocket_api.websocket_command({
-    vol.Required("type"): f"{DOMAIN}/room_layout/save",
+_COMMON = {
     vol.Required("signature"): str,
+    vol.Required("footprint"): str,
     vol.Required("revision"): int,
-    vol.Required("size"): list,
     vol.Required("regions"): list,
     vol.Required("new_rooms"): list,
     vol.Optional("replace_layout", default=False): bool,
+}
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/room_layout/draft",
+    **_COMMON,
+    vol.Required("action"): str,
+    vol.Optional("issue"): str,
+    vol.Optional("target_region"): str,
+    vol.Optional("target_area"): str,
+    vol.Optional("new_id"): str,
+    vol.Optional("first"): str,
+    vol.Optional("other"): str,
+    vol.Optional("points"): list,
 })
+@websocket_api.require_admin
+@websocket_api.async_response
+async def edit_room_layout(hass, connection, msg):
+    store, lock = hass.data[_KEY]
+    try:
+        async with lock:
+            old = await store.async_load() or {}
+            context, selected, image_uid = _context(hass, connection)
+            snapshot = await _snapshot(hass, context, selected, image_uid)
+            _binding_valid(snapshot, old, msg)
+            areas, floors = _choices(hass)
+            result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors)
+            _source(hass, snapshot)
+    except Exception as err:
+        _send_error(connection, msg, err)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/save", **_COMMON})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def save_room_layout(hass, connection, msg):
@@ -108,31 +242,32 @@ async def save_room_layout(hass, connection, msg):
     try:
         async with lock:
             old = await store.async_load() or {}
-            context = _context(hass, connection)
-            if msg["signature"] != context["signature"]:
-                raise ValueError("The map binding or calibration changed. Reload the editor before saving.")
-            revision = old.get("revision", 0)
-            if msg["revision"] != revision:
-                raise ValueError("Someone saved a newer layout. Reload the editor before saving again.")
-            if old and (old.get("signature") != context["signature"] or old.get("size") != msg["size"]) and not msg["replace_layout"]:
-                raise ValueError("The saved layout belongs to a different map or image size. Start a replacement outline first.")
+            context, selected, image_uid = _context(hass, connection)
+            snapshot = await _snapshot(hass, context, selected, image_uid)
+            _binding_valid(snapshot, old, msg)
+            fp = snapshot["footprint"]
             areas, floors = _choices(hass)
-            regions, plans = validate_layout(msg["size"], msg["regions"], msg["new_rooms"], areas, floors)
+            regions, plans = await hass.async_add_executor_job(_publish_plan, fp, msg, areas, floors)
+            latest_context, latest_device, latest_image_uid = _context(hass, connection)
+            if (latest_context != context or latest_device != selected or latest_image_uid != image_uid):
+                raise ValueError("The room editor's map binding changed before publishing. Reload first.")
+            _source(hass, snapshot)
+            if _choices(hass) != (areas, floors):
+                raise ValueError("Areas or floors changed during review. Reload before publishing.")
             registry = ar.async_get(hass)
             for ref, fields in plans.items():
                 created[ref] = registry.async_create(**fields).id
             for region in regions:
                 region["area_id"] = created.get(region["area_id"], region["area_id"])
-            layout = {"signature": context["signature"], "size": msg["size"],
-                      "regions": regions, "revision": revision + 1}
+            layout = {"schema": 2, "signature": snapshot["context"]["signature"], "size": list(fp.size),
+                      "footprint": fp.identity, "regions": regions, "revision": old.get("revision", 0) + 1}
             await store.async_save(layout)
-            result = _result(hass, context, layout)
+            result = _result(hass, snapshot["context"], layout)
     except Exception as err:
-        if not isinstance(err, ValueError):
-            _LOGGER.exception("Could not save Vacuum Manager room layout")
-        message = str(err) if isinstance(err, ValueError) else "Vacuum Manager could not save the layout. Check the HA log."
         if created:
-            message += " Some new Areas may have been created; reload before retrying. Existing Areas were not removed."
-        connection.send_error(msg["id"], "invalid_layout", message)
+            connection.send_error(msg["id"], "invalid_layout",
+                                  "The layout was not confirmed. Some new Areas may have been created; reload before retrying.")
+        else:
+            _send_error(connection, msg, err)
         return
     connection.send_result(msg["id"], result)
