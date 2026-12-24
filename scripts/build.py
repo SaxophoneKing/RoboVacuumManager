@@ -15,7 +15,7 @@ ROOM_SOURCES = [ROOT / "frontend/room-geometry.mjs", ROOT / "frontend/room-edito
 
 def compile_assets():
     component_paths = [p for p in COMPONENT.rglob("*")
-                       if p.is_file() and p.suffix in (".py", ".json") and p.name != "_release.py"]
+                       if p.is_file() and p.suffix in (".py", ".json", ".yaml") and p.name != "_release.py"]
     brand_paths = (COMPONENT / "brand").glob("icon*.png")
     inputs = sorted([*component_paths, *SOURCES, *ROOM_SOURCES, *brand_paths])
     digest = hashlib.sha256()

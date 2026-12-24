@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.2.7 / build b9b818c5eaadf7580777
+// Vacuum Manager Room Editor 0.3.0 / build d7f06efae98b1072fbb0
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,13 +128,21 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'b9b818c5eaadf7580777';
+const ROOM_BUILD = 'd7f06efae98b1072fbb0';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
 const tuple = p => `${p.x},${p.y}`;
 const option = (value,label) => new Option(label,value);
 const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
+const SYNC_MESSAGES = {
+  synced:'Robot room boundaries match.', writer_unavailable:'Native boundary writing is not available for this Roborock connection.',
+  not_requested:'Native boundary sync was not requested.', preview_only:'Preview only: no robot map write was sent.',
+  not_allowed:'Robot map write was not allowed.', not_representable:'Not a single supported native split or merge.',
+  robot_busy:'Robot is busy. No map write was sent.', local_after_readback:'Robot read-back did not match. Home Assistant’s layout remains authoritative.',
+  map_changed:'The active map changed. No robot map write was sent.', readback_unavailable:'Robot map read-back was unavailable.',
+  unconfirmed:'Robot map edit is unconfirmed. Refresh, review, and publish again to recheck before starting a Space job.',
+};
 const SURFACE_COLOR = '#52e4ff';
 const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
 const draftRegions = regions => regions.map(r=>r.intent?{id:r.id,area_id:r.area_id,polygons:r.intent}:r);
@@ -206,7 +214,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <div class="inspector" id="inspector" hidden></div>
         <h2>Area assignments</h2>
         <div id="list"></div>
-        <div id="review" hidden></div>
+        <div id="review" hidden></div><label id="native-label" hidden><input id="sync-native" type="checkbox"> Try verified native room sync on publish</label><button type="button" id="native-preview" hidden>Preview robot sync</button>
         <footer><button id="preview" class="primary">Review layout</button><button id="save" class="primary" hidden>Publish layout</button></footer>
         <dialog id="newroom" aria-labelledby="roomtitle">
           <form id="newform">
@@ -267,8 +275,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(surface)this.q('surfacechoices').querySelector('button')?.focus();
     };
     this.q('changeform').onsubmit=e=>{e.preventDefault();void this._applyChange();};
-    this.q('preview').onclick=()=>{if(this._publishable()){this.review=true;this._render();}};
+    this.q('preview').onclick=()=>{if(this._publishable()){this.q('sync-native').checked=false;this.review=true;this._render();}};
     this.q('save').onclick=()=>void this._save();
+    this.q('native-preview').onclick=()=>void this._previewNative();
   }
   async _load(keepDraft=false){
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);return;}
@@ -354,7 +363,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _editable(){return Boolean(this._source&&this._size&&!this._loading&&!this._busy&&!this.stale&&!this._needsRefresh);}
   _publishable(){
     const old=this._data?.layout;
-    return this._editable()&&(this.dirty||Boolean(old&&old.schema!==3))&&this.canPublish&&!this.mode&&!this.pending;
+    return this._editable()&&(this.dirty||Boolean(old))&&this.canPublish&&!this.mode&&!this.pending;
   }
   _start(mode){
     if(!this._editable()||mode!=='trace'&&!this._chosen())return;
@@ -608,16 +617,28 @@ class VacuumManagerRoomEditor extends HTMLElement {
       };
     });
   }
+  async _previewNative(){
+    if(!this.review||!this._publishable())return;
+    await this._perform(async()=>{
+      const result=await this._call('draft',this.regions,this.newRooms,{action:'native_preview'});
+      return ()=>{
+        const op=result.operation;
+        const plan=op?.kind==='split'?`Split native room ${op.segment}.`:op?.kind==='merge'?`Merge native rooms ${op.segments.join(' and ')}.`:
+          (SYNC_MESSAGES[result.status]||'No verified native edit.');
+        this._setStatus(`Native preview: ${plan}${!result.writer_available&&result.status!=='synced'?' No native writer is available for this connection.':''} Nothing was written.`);
+      };
+    });
+  }
   async _save(){
     if(!this._publishable()||!this.review)return;
     await this._perform(async()=>{
-      const data=await this._call('save',this.regions,this.newRooms);
+      const data=await this._call('save',this.regions,this.newRooms,{sync_native:this.q('sync-native').checked});
       return ()=>{
         this._data={...this._data,...data};
         const saved=new Map(data.layout.regions.map(r=>[r.id,r]));
         this.regions=this.regions.filter(r=>saved.has(r.id)).map(r=>({...r,area_id:saved.get(r.id).area_id}));this.newRooms=[];
         this.issues=[];this.canPublish=true;this.dirty=false;this.replaceLayout=false;this.undo=[];this._cancel();
-        this._setStatus(`Layout revision ${data.layout.revision} published. No commands were sent to the vacuum.`);
+        this._setStatus(`Layout revision ${data.layout.revision} saved in Home Assistant. ${SYNC_MESSAGES[data.layout.native_sync]||''}`,data.layout.native_sync==='unconfirmed');
       };
     });
   }
@@ -761,8 +782,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const overlap=this.issues.filter(i=>i.kind==='overlap').length,voids=this.issues.length-overlap;
     this.q('coverage').textContent=!this._source||this._needsRefresh?'Publish requires a verified robot floor grid.':
       `${overlap} overlap(s), ${voids} void(s). ${this._source.unresolved?`Publish blocked: ${this._source.scan} scan cell(s), ${this._source.unknown} unknown cell(s).`:this.canPublish?'All traversable floor is assigned exactly once.':'Resolve all coverage issues before publishing.'}`;
-    review.hidden=!this.review;
-    review.textContent=`Review ${active.length} room(s). Publishing will create ${this.newRooms.length} new Home Assistant Area(s), if any. Nothing is written to the robot.${this.replaceLayout?' This replaces the saved layout.':''}`;
+    review.hidden=!this.review;this.q('native-label').hidden=!this.review;this.q('sync-native').disabled=this._busy;
+    this.q('native-preview').hidden=!this.review;this.q('native-preview').disabled=!this._publishable();
+    review.textContent=`Review ${active.length} room(s). Publishing will create ${this.newRooms.length} new Home Assistant Area(s), if any. The layout is always saved in Home Assistant. Native sync can attempt one supported boundary edit.${this.replaceLayout?' This replaces the saved layout.':''}`;
     this._draw();
   }
 }
