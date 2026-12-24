@@ -8,7 +8,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import split
 
 from .room_coverage import (
-    Region, _current_issue, _join, _polygons, analyze, edit_issue, require_complete, resolution_options,
+    Region, _current_issue, _join, _polygon_cut, _polygons, analyze, edit_issue, require_complete, resolution_options,
     verify_transfer,
 )
 from .room_layout import MAX_REGIONS, MAX_VERTICES, _identifier, shape_of, shape_rings, validate_layout
@@ -185,33 +185,42 @@ def surface_edit(footprint, regions, areas, plans, requested=None, *, retain_emp
     before = analyze(footprint.shape, regions)
     if footprint.unresolved or not before.can_publish:
         raise ValueError("Resolve coverage issues before aligning room boundaries.")
-    by_id = {r.id: r for r in regions}
+    displayed = {r.id: r for r in before.regions}
+    intent = {r.id: r for r in regions}
     hints = []
     for hint in suggestions(footprint, before.regions, picked=picked, mode=mode, corners=corners,
                             target=target, manual=manual, points=points):
         if requested is not None and hint.get("id") != requested:
             continue
         if not hint.get("id"):
-            if target or picked is not None:
-                hints.append(hint)
+            hints.append(hint)
             continue
-        a, b = (by_id[r] for r in hint["rooms"])
+        a, b = (displayed[r] for r in hint["rooms"])
         try:
-            shapes = transfer(footprint, a, b, hint, [r for r in regions if r.id not in hint["rooms"]])
-            changes = {r.id: replace(r, shape=s) for r, s in zip((a, b), shapes, strict=True)}
+            # The proposed seam was derived from the clipped floor. Rebuild that
+            # same partition, then restore the original intent outside the scan.
+            shapes = transfer(footprint, a, b, hint, [r for r in before.regions if r.id not in hint["rooms"]])
+            changes = {r.id: replace(intent[r.id], shape=_join([shape, _polygon_cut(intent[r.id].shape, footprint.shape)]))
+                       for r, shape in zip((a, b), shapes, strict=True)}
             edited = tuple(changes.get(r.id, r) for r in regions)
             after = analyze(footprint.shape, edited)
-            require_complete(after)
-            if {r.id for r in after.regions} != {r.id for r in before.regions}:
-                raise ValueError("The alignment would remove a displayed room.")
+            if not after.can_publish:
+                raise ValueError("The replacement would leave an overlap or an unassigned patch on the traversable floor.")
+            revised = {r.id: r.shape for r in after.regions}
+            expected = {**{r.id: r.shape for r in before.regions}, a.id: shapes[0], b.id: shapes[1]}
+            if revised.keys() != expected.keys() or any(
+                    _polygon_cut(revised[k], shape).area or _polygon_cut(shape, revised[k]).area
+                    for k, shape in expected.items()):
+                raise ValueError("The fitted seam could not be saved without changing the clipped room outlines.")
             result = describe(footprint, edited, areas, plans, retain_empty=retain_empty, result=after)
-        except (GEOSException, ValueError):
+        except (GEOSException, ValueError) as err:
+            reason = ("The room geometry could not be verified at map precision."
+                      if isinstance(err, GEOSException) else str(err))
             if requested is not None:
-                raise ValueError("The alignment no longer preserves both rooms and complete floor coverage. Nothing changed.") from None
-            if target or picked is not None:
-                hint.pop("id", None)
-                hint.update(line=[], shape=None, reason="This fit would change more than the selected seam or leave invalid room coverage. Try a different shape or redraw the joins.")
-                hints.append(hint)
+                raise ValueError(f"{reason} No draft changes were applied.") from None
+            hint.pop("id", None)
+            hint.update(line=[], shape=None, reason=reason)
+            hints.append(hint)
             continue
         if requested is not None:
             return result
