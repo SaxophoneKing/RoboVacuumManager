@@ -17,7 +17,7 @@ from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .room_layout import shape_rings
-from .room_operations import check_publish, describe, request_regions, resolve, review_edit
+from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit
 from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
@@ -124,7 +124,7 @@ def _binding_valid(snapshot, old, msg):
 
 def _same_frame(snapshot, layout):
     ctx = snapshot["context"]
-    signature = ctx["signature"] if layout.get("schema") == 2 else ctx["legacy_signature"]
+    signature = ctx["signature"] if layout.get("schema") in (2, 3) else ctx["legacy_signature"]
     return layout.get("signature") == signature and layout.get("size") == list(snapshot["footprint"].size)
 
 
@@ -132,13 +132,15 @@ def _draft(fp, msg, areas, floors):
     action = msg["action"]
     regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors,
                                      keep_unused_plans=action == "resolve")
-    if action == "analyze":
+    if action in ("analyze", "trace"):
+        if action == "trace":
+            check_trace(fp, regions, msg.get("first"))
         return describe(fp, regions, areas, plans)
     if action == "resolve":
         return resolve(fp, regions, plans, areas, msg.get("issue"), msg.get("target_region"),
                        msg.get("target_area"), msg.get("new_id"))
     if action in ("divide", "merge"):
-        return {"parts": review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))}
+        return review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))
     raise ValueError("Unknown room draft action.")
 
 
@@ -153,9 +155,11 @@ def _initial_view(fp, layout, stale, areas, floors):
 
 def _publish_plan(fp, msg, areas, floors):
     regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors)
-    verified = check_publish(fp, regions)
-    used = {r["area_id"] for r in verified}
-    return verified, {key: val for key, val in plans.items() if key in used}
+    intent, effective_ids = check_publish(fp, regions)
+    used = {r["area_id"] for r in intent if r["id"] in effective_ids}
+    if any(r["area_id"] in plans and r["area_id"] not in used for r in intent):
+        raise ValueError("A new Home Assistant Area must have some currently traversable floor.")
+    return intent, {key: val for key, val in plans.items() if key in used}
 
 
 def _send_error(connection, msg, error):
@@ -259,7 +263,7 @@ async def save_room_layout(hass, connection, msg):
                 created[ref] = registry.async_create(**fields).id
             for region in regions:
                 region["area_id"] = created.get(region["area_id"], region["area_id"])
-            layout = {"schema": 2, "signature": snapshot["context"]["signature"], "size": list(fp.size),
+            layout = {"schema": 3, "signature": snapshot["context"]["signature"], "size": list(fp.size),
                       "footprint": fp.identity, "regions": regions, "revision": old.get("revision", 0) + 1}
             await store.async_save(layout)
             result = _result(hass, snapshot["context"], layout)

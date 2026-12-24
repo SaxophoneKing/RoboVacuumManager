@@ -8,6 +8,7 @@ const tuple = p => `${p.x},${p.y}`;
 const option = (value,label) => new Option(label,value);
 const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
 const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
+const draftRegions = regions => regions.map(r=>r.intent?{id:r.id,area_id:r.area_id,polygons:r.intent}:r);
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
 class VacuumManagerRoomEditor extends HTMLElement {
@@ -46,10 +47,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <p class="muted">Define rooms on the existing map. This editor does not start cleaning or change the robot’s map.</p>
         <p id="status" role="status" aria-live="polite">Loading the configured map…</p>
         <div class="tools">
-          <button id="trace">Trace room</button><button id="divide">Divide</button><button id="merge">Merge</button>
+          <button id="trace">Trace room</button><button id="retrace">Retrace selected room</button><button id="divide">Divide</button><button id="merge">Merge</button>
           <button id="finish" hidden>Finish outline</button><button id="vertex" hidden>Undo point</button>
           <button id="replace" hidden>Start replacement draft</button>
-          <button id="cancel" hidden>Cancel tool</button><button id="undo">Undo edit</button><button id="reload">Reload saved layout</button>
+          <button id="cancel" hidden>Cancel tool</button><button id="undo">Undo edit</button><button id="refresh">Refresh map</button><button id="reload">Reload saved layout</button>
         </div>
         <p id="coverage" role="status" class="muted"></p>
         <svg id="map" aria-label="Map showing room shapes and coverage issues" viewBox="0 0 1 1">
@@ -87,11 +88,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
     this._imageUrl=null;this._source=null;this._data=null;this._size=null;
   }
-  set hass(value){this._hass=value;this._maybeLoad();}
+  set hass(value){
+    this._hass=value;this._maybeLoad();
+    const state=this._mapState();
+    if(this._mounted&&this._started&&!this._loading&&!this._busy&&this._data&&state&&state!==this._seenMap&&
+        !this.dirty&&!this.mode&&!this.review&&!this.pending&&!this.q('newroom').open)void this._load();
+  }
+  _mapState(){return this._hass?.states?.[this._data?.map_entity]?.state;}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._load();}}
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bind(){
-    for(const id of ['trace','divide','merge'])this.q(id).onclick=()=>this._start(id);
+    for(const id of ['trace','retrace','divide','merge'])this.q(id).onclick=()=>this._start(id);
     this.q('replace').onclick=()=>{
       if(this.stale&&window.confirm('Start a replacement draft? The published layout will remain until you publish again.')){
         this._snapshot();this.stale=false;this.replaceLayout=true;this._setStatus('Replacement draft started. Assign voids or trace new rooms.');this._render();
@@ -101,6 +108,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('vertex').onclick=()=>{this.points.pop();this._render();};
     this.q('cancel').onclick=()=>this._cancel();
     this.q('undo').onclick=()=>{const prior=this.undo.pop();if(prior){Object.assign(this,prior);this._cancel();}};
+    this.q('refresh').onclick=()=>{if(!this._loading&&!this._busy&&!this.mode&&!this.pending&&!this.review)void this._load(true);};
     this.q('reload').onclick=()=>{
       if(!this._loading&&!this._busy&&(!this.dirty||window.confirm('Discard draft edits and reload the saved layout and map?')))void this._load();
     };
@@ -113,14 +121,21 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('preview').onclick=()=>{if(this._publishable()){this.review=true;this._render();}};
     this.q('save').onclick=()=>void this._save();
   }
-  async _load(){
+  async _load(keepDraft=false){
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);return;}
-    this._loading=true;this._size=null;this._source=null;this._setStatus('Loading the configured robot map…');this._render();
+    const retain=keepDraft&&this.dirty;
+    const prior={revision:this._data?.layout?.revision||0,signature:this._data?.signature,source:this._source,
+      selected:this.selected,replace:this.replaceLayout};
+    const observed=this._mapState();
+    this._seenMap=observed;
+    this._loading=true;this._setStatus('Loading the configured robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
       const data=await this._hass.callWS({type:'vacuum_manager/room_layout/get'});
       if(data.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
+      if(gen!==this._generation)return;
+      if(!observed)this._seenMap=this._hass?.states?.[data.map_entity]?.state;
       const source=data.source;
       let blob;
       if(source){
@@ -128,8 +143,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
         const raw=atob(source.image);
         blob=new Blob([Uint8Array.from(raw,c=>c.charCodeAt(0))],{type:'image/png'});
       }else{
-        this._setStatus(data.source_error||'Robot floor coverage is unavailable. Publish is blocked.',true);
-        if(gen!==this._generation)return;
+        const message=data.source_error||'Robot floor coverage is unavailable. Publish is blocked.';
+        if(retain)throw new Error(message);
+        this._setStatus(message,true);this._size=null;this._source=null;this._needsRefresh=true;
         this._data=data;this.regions=[];this.issues=[];this.points=[];this.newRooms=[];this.undo=[];
         this.selected=null;this.pending=null;this.mode=null;this.review=false;this.dirty=false;
         return;
@@ -139,6 +155,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(gen!==this._generation)return;
       const size=[probe.naturalWidth,probe.naturalHeight];
       if(!matchesSize(source.size,size)||!size.every(n=>n>0&&n<=20000))throw new Error('The cached PNG and robot floor grid do not align.');
+      let view=source;
+      if(retain){
+        if(!prior.source||data.signature!==prior.signature||(data.layout?.revision||0)!==prior.revision||data.stale&&!prior.replace){
+          throw new Error('The map frame or saved revision changed. The draft cannot be moved onto it.');
+        }
+        view=await this._hass.callWS({type:'vacuum_manager/room_layout/draft',action:'analyze',
+          signature:data.signature,footprint:source.identity,revision:prior.revision,replace_layout:prior.replace,
+          regions:draftRegions(this.regions),new_rooms:this.newRooms});
+        if(gen!==this._generation)return;
+      }
       if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
       this._imageUrl=url;url=null;this._size=size;
       const image=this.q('map').querySelector('image');
@@ -146,39 +172,54 @@ class VacuumManagerRoomEditor extends HTMLElement {
       this.q('map').setAttribute('viewBox',`0 0 ${size.join(' ')}`);
       this._data={...data,source:undefined};
       this._source={identity:source.identity,outline:source.outline,unresolved:source.unresolved,scan:source.scan,unknown:source.unknown};
-      this.regions=source.regions;this.issues=source.issues;this.canPublish=source.can_publish;this.stale=data.stale;
-      this.newRooms=[];this.undo=[];this.mode=null;this.points=[];this.pending=null;this.review=false;this.replaceLayout=false;
-      this.selected=this.issues[0]?.id||this.regions[0]?.id;
-      this.dirty=Boolean(data.layout&&!this.stale&&data.layout.footprint!==source.identity);
-      this._setStatus(this.stale?'The saved layout belongs to a different map or transform. It has not been changed.':
-        data.layout?.schema!==2&&data.layout?'Loaded your saved assignments into a draft. Check alignment and resolve the highlighted coverage issues.':
+      this.regions=view.regions;this.issues=view.issues;this.canPublish=view.can_publish;this.emptyPlan=view.empty_plan;
+      this.stale=data.stale&&!(retain&&prior.replace);
+      if(!retain)this.newRooms=[];
+      this.undo=[];this.mode=null;this.points=[];this.pending=null;this.review=false;this.replaceLayout=retain&&prior.replace;
+      this.selected=(retain&&this.regions.some(r=>r.id===prior.selected)?prior.selected:null)||this.issues[0]?.id||this.regions[0]?.id;
+      this.dirty=retain;this._needsRefresh=false;
+      this._setStatus(retain?'Draft kept and rechecked on the latest map. Edit undo history was cleared.':
+        this.stale?'The saved layout belongs to a different map or transform. It has not been changed.':
+        data.layout&&data.layout.schema!==3?'Loaded saved outlines. Retrace a room if its older outline clipped out blocked floor.':
+        data.layout&&data.layout.footprint!==source.identity?'Floor changed since publication. Coverage was rechecked without changing saved room boundaries.':
         'Select a room or coverage issue on the map or in Area Assignments.');
-    }catch(err){if(gen===this._generation)this._setStatus(err.message||'Unable to open the room editor.',true);}
+    }catch(err){
+      if(gen===this._generation){
+        this._needsRefresh=true;
+        this._setStatus(`${err.message||'Unable to open the room editor.'}${retain?' Draft retained; retry Refresh map or use Reload saved layout.':''}`,true);
+      }
+    }
     finally{if(url)URL.revokeObjectURL(url);if(gen===this._generation){this._loading=false;this._render();}}
   }
   _snapshot(){
     this.undo.push({regions:this.regions,issues:this.issues,newRooms:this.newRooms,selected:this.selected,
-      dirty:this.dirty,stale:this.stale,replaceLayout:this.replaceLayout,canPublish:this.canPublish});
+      dirty:this.dirty,stale:this.stale,replaceLayout:this.replaceLayout,canPublish:this.canPublish,emptyPlan:this.emptyPlan});
     if(this.undo.length>30)this.undo.shift();
     this.dirty=true;this.review=false;
   }
   _cancel(){this.mode=null;this.points=[];this.pending=null;this.review=false;this._render();}
   _chosen(){return this.regions.find(r=>r.id===this.selected);}
   _issue(){return this.issues.find(i=>i.id===this.selected);}
-  _editable(){return Boolean(this._source&&this._size&&!this._loading&&!this._busy&&!this.stale);}
-  _publishable(){return this._editable()&&this.dirty&&this.canPublish&&!this.mode&&!this.pending;}
+  _editable(){return Boolean(this._source&&this._size&&!this._loading&&!this._busy&&!this.stale&&!this._needsRefresh);}
+  _publishable(){
+    const old=this._data?.layout;
+    return this._editable()&&(this.dirty||Boolean(old&&old.schema!==3))&&this.canPublish&&!this.mode&&!this.pending;
+  }
   _start(mode){
     if(!this._editable()||mode!=='trace'&&!this._chosen())return;
     if(mode==='trace'&&this.regions.length>=48){this._setStatus('This layout already has 48 regions.',true);return;}
     this.mode=mode;this.points=[];this.review=false;
     this._setStatus({trace:'Click the corners of a new room in order, then Finish outline. Outside floor will be clipped.',
-      divide:'Start near the room boundary, add optional bends, then finish near the boundary.',
+      retrace:'Draw a replacement boundary for this room. Its Area assignment will be kept.',
+      divide:'Start near the dashed room boundary, add optional bends, then finish near the boundary.',
       merge:'Click a neighboring room to merge into the selected room.'}[mode]);this._render();
   }
   async _finishTrace(){
     try{
-      const points=roomOutline(this.points),id=uid('region');
-      await this._update([...this.regions,{id,points,area_id:null}],this.newRooms,{action:'analyze'},id);
+      const old=this.mode==='retrace'?this._chosen():null;
+      const points=roomOutline(this.points),id=old?.id||uid('region');
+      const next=[...this.regions.filter(r=>r!==old),{id,points,area_id:old?.area_id||null}];
+      await this._update(next,this.newRooms,{action:'trace',first:id},id);
     }catch(err){this._setStatus(err.message,true);}
   }
   _point(e){
@@ -190,13 +231,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._editable()||this.pending||this.review)return;
     const p=this._point(e);if(!p)return;
     const {region,issue}=e.target.dataset||{};
-    if(this.mode==='trace'){
+    if(['trace','retrace'].includes(this.mode)){
       if(this.points.length>=160){this._setStatus('The outline has reached the 160-point limit.',true);return;}
       this.points.push(p);
     }else if(this.mode==='divide'){
       const room=this._chosen(),threshold=Math.max(3,Math.min(20,Math.min(...this._size)*.035));
       let nearest=null,best=Infinity;
-      for(const rings of room.polygons)for(const ring of rings){
+      for(const rings of room.intent)for(const ring of rings){
         const hit=snapRoomBoundary(ring,p,threshold);
         if(hit){const distance=Math.hypot(hit.x-p.x,hit.y-p.y);if(distance<best){nearest=hit;best=distance;}}
       }
@@ -220,7 +261,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     await this._perform(async()=>{
       const result=await this._call('draft',this.regions,this.newRooms,{action:kind,first:region.id,
         ...(other&&{other:other.id}),...(points&&{points})});
-      return ()=>this._offer({kind,region,other,parts:result.parts});
+      return ()=>this._offer({kind,region,other,parts:result.parts,intent:result.intent});
     });
   }
   _offer(change){
@@ -241,9 +282,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     let selected=c.region.id;
     if(c.kind==='divide'){
       const keep=assignment==='none'?-1:Number(assignment),newId=uid('region');
-      next.push(...c.parts.map((polygons,i)=>({id:i===(keep===1?0:1)?newId:c.region.id,polygons,area_id:i===keep?c.region.area_id:null})));
+      next.push(...c.intent.map((polygons,i)=>({id:i===(keep===1?0:1)?newId:c.region.id,polygons,area_id:i===keep?c.region.area_id:null})));
       selected=newId;
-    }else next.push({id:c.region.id,polygons:c.parts[0],area_id:assignment==='first'?c.region.area_id:assignment==='second'?c.other.area_id:null});
+    }else next.push({id:c.region.id,polygons:c.intent[0],area_id:assignment==='first'?c.region.area_id:assignment==='second'?c.other.area_id:null});
     await this._update(next,this.newRooms,{action:'analyze'},selected);
   }
   _areaChoices(){
@@ -253,7 +294,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       .sort((a,b)=>a.label.localeCompare(b.label));
   }
   _areaName(id){return !id?'Unassigned':this._areaChoices().find(a=>a.id===id)?.label||'Missing Area';}
-  _roomName(r){return `Room ${this.regions.indexOf(r)+1} · ${this._areaName(r.area_id)}`;}
+  _roomName(r){return `Room ${this.regions.indexOf(r)+1} · ${this._areaName(r.area_id)}${r.polygons?.length===0?' · No traversable floor':''}`;}
   _issueName(issue){
     const i=issue.number;
     return `${issue.kind==='overlap'?'Overlap':'Void'} ${i}`;
@@ -304,7 +345,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _call(command,regions,new_rooms,extra={}){
     return this._hass.callWS({type:`vacuum_manager/room_layout/${command}`,signature:this._data.signature,
-      footprint:this._source.identity,revision:this._data.layout?.revision||0,regions,new_rooms,replace_layout:this.replaceLayout,...extra});
+      footprint:this._source.identity,revision:this._data.layout?.revision||0,regions:draftRegions(regions),new_rooms,replace_layout:this.replaceLayout,...extra});
   }
   async _perform(task){
     if(!this._editable())return;
@@ -317,10 +358,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
     await this._perform(async()=>{
       const result=await this._call('draft',regions,plans,args);
       return ()=>{
-        this._snapshot();this.regions=result.regions;this.issues=result.issues;this.canPublish=result.can_publish;
+        this._snapshot();this.regions=result.regions;this.issues=result.issues;this.canPublish=result.can_publish;this.emptyPlan=result.empty_plan;
         this.newRooms=plans.filter(p=>this.regions.some(r=>r.area_id===p.id));
         this.selected=this.regions.some(r=>r.id===selected)?selected:this.issues[0]?.id;
-        this._cancel();this._setStatus('Draft updated. No Home Assistant Areas or robot settings were changed.');
+        this._cancel();
+        const traced=args.action==='trace'&&this._chosen();
+        this._setStatus(traced&&!traced.area_id?'Assign this room in Selected on map to include all traversable patches inside its outline at once.':
+          'Draft updated. No Home Assistant Areas or robot settings were changed.');
       };
     });
   }
@@ -329,8 +373,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
     await this._perform(async()=>{
       const data=await this._call('save',this.regions,this.newRooms);
       return ()=>{
-        this._data={...this._data,...data};this.regions=data.layout.regions;this.newRooms=[];
-        this.issues=[];this.canPublish=true;this.dirty=false;this.replaceLayout=false;this.undo=[];this._cancel();
+        this._data={...this._data,...data};
+        const saved=new Map(data.layout.regions.map(r=>[r.id,r]));
+        this.regions=this.regions.filter(r=>saved.has(r.id)).map(r=>({...r,area_id:saved.get(r.id).area_id}));this.newRooms=[];
+        this.issues=[];this.canPublish=true;this.emptyPlan=false;this.dirty=false;this.replaceLayout=false;this.undo=[];this._cancel();
         this._setStatus(`Layout revision ${data.layout.revision} published. No commands were sent to the vacuum.`);
       };
     });
@@ -353,9 +399,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._size||!this._source)return;
     const rim=this._path(this._source.outline,'#42bdab',0,false);
     rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
-    const parts=this.pending?.parts;
+    const selected=this._chosen(),parts=this.pending?.parts;
+    const outlines=this.pending?.intent||(selected?.intent?[selected.intent]:[]);
+    for(const [i,outline] of outlines.entries()){
+      const boundary=this._path(outline,parts?COLORS[i%COLORS.length]:'#fff',0,false);
+      boundary.setAttribute('stroke-dasharray','5 4');sketch.append(boundary);
+    }
     const regions=parts?parts.map((polygons,i)=>({polygons,id:`piece${i}`})):this.regions;
     for(const [i,r] of regions.entries()){
+      if(!r.polygons.length)continue;
       const el=this._path(r.polygons,COLORS[i%COLORS.length],parts||r.id===this.selected?'.52':'.30',r.id===this.selected);
       el.dataset.region=r.id;rooms.append(el);
       this._label(r.polygons,parts?`Piece ${i+1}`:String(i+1),rooms,.04);
@@ -387,16 +439,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const chosen=this._chosen(),issue=this._issue();
     this.q('change').hidden=!this.pending;
     for(const el of this.q('changeform').querySelectorAll('button, select'))el.disabled=this._busy;
-    this.q('map').toggleAttribute('hidden',!this._size);this.q('map').dataset.drawing=String(this.mode==='trace'||this.mode==='divide');
-    for(const id of ['trace','divide','merge']){
+    this.q('map').toggleAttribute('hidden',!this._size);this.q('map').dataset.drawing=String(['trace','retrace','divide'].includes(this.mode));
+    for(const id of ['trace','retrace','divide','merge']){
       this.q(id).disabled=editBlocked||(id!=='trace'&&(!chosen||id==='merge'&&this.regions.length<2));
       this.q(id).setAttribute('aria-pressed',String(this.mode===id));
     }
-    this.q('finish').hidden=this.mode!=='trace';this.q('finish').disabled=blocked||this.points.length<3;
-    this.q('vertex').hidden=!['trace','divide'].includes(this.mode);this.q('vertex').disabled=blocked||!this.points.length||Boolean(this.pending);
+    this.q('finish').hidden=!['trace','retrace'].includes(this.mode);this.q('finish').disabled=blocked||this.points.length<3;
+    this.q('vertex').hidden=!['trace','retrace','divide'].includes(this.mode);this.q('vertex').disabled=blocked||!this.points.length||Boolean(this.pending);
     this.q('replace').hidden=!this.stale||!this._source;this.q('replace').disabled=this._busy||this._loading;
     this.q('cancel').hidden=!this.mode&&!this.review;this.q('cancel').disabled=this._busy;
     this.q('undo').disabled=blocked||!this.undo.length;
+    this.q('refresh').disabled=this._loading||this._busy||Boolean(this.mode||this.pending||this.review);
     this.q('reload').disabled=this._loading||this._busy;
     this.q('preview').disabled=!this._publishable();this.q('preview').hidden=Boolean(this.review);
     this.q('save').hidden=!this.review;this.q('save').disabled=!this._publishable();
@@ -407,8 +460,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     for(const item of this.regions)list.append(this._row(item,false));
     if(!list.childElementCount)list.textContent='No room coverage to display.';
     const overlap=this.issues.filter(i=>i.kind==='overlap').length,voids=this.issues.length-overlap;
-    this.q('coverage').textContent=!this._source?'Publish requires a verified robot floor grid.':
-      `${overlap} overlap(s), ${voids} void(s). ${this._source.unresolved?`Publish blocked: ${this._source.scan} scan cell(s), ${this._source.unknown} unknown cell(s).`:this.canPublish?'All traversable floor is assigned exactly once.':'Resolve all coverage issues before publishing.'}`;
+    this.q('coverage').textContent=!this._source||this._needsRefresh?'Publish requires a verified robot floor grid.':
+      `${overlap} overlap(s), ${voids} void(s). ${this._source.unresolved?`Publish blocked: ${this._source.scan} scan cell(s), ${this._source.unknown} unknown cell(s).`:this.canPublish?'All traversable floor is assigned exactly once.':this.emptyPlan?'A new Area needs some traversable floor before publishing.':'Resolve all coverage issues before publishing.'}`;
     review.hidden=!this.review;
     review.textContent=`Review ${this.regions.length} room(s). Publishing will create ${this.newRooms.length} new Home Assistant Area(s), if any. Nothing is written to the robot.${this.replaceLayout?' This replaces the saved layout.':''}`;
     this._draw();

@@ -7,7 +7,9 @@ from types import ModuleType, SimpleNamespace as S
 import unittest
 from unittest.mock import patch
 
-from test_roborock_coverage_adapter import adapter, content
+from shapely.geometry import Point, box
+
+from test_roborock_coverage_adapter import adapter, content, ops
 
 
 def load_api():
@@ -90,7 +92,7 @@ class PublishTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.writes),1)
         saved=self.store.writes[0]
         self.assertEqual(saved['revision'],6)
-        self.assertEqual(saved['schema'],2)
+        self.assertEqual(saved['schema'],3)
         self.assertEqual([r['area_id'] for r in saved['regions']],['existing','hall'])
         self.assertEqual(self.old['regions'][0]['area_id'],'existing')
 
@@ -113,3 +115,84 @@ class PublishTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(api,'_current',return_value=(0,object())):
             await api.save_room_layout(self.hass,self.conn,self.msg)
         self.assertIn('map updated',self.errors[-1][-1]);self.assert_unchanged()
+
+    async def test_published_outline_survives_obstacle_and_reprojects_on_read(self):
+        blocked=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        self.snapshot['footprint']=blocked
+        self.msg.update(footprint=blocked.identity,regions=[trace('a','existing',0,8),trace('b','new-entry',8,12)])
+        await api.save_room_layout(self.hass,self.conn,self.msg)
+        self.assertFalse(self.errors)
+        saved=self.store.writes[0]
+        self.areas['hall']=S(id='hall',name='Hall',floor_id=None)
+        self.assertTrue(api._same_frame(self.snapshot,saved))
+        blocked_view=api._initial_view(blocked,saved,False,self.areas,{})
+        reopened=api._initial_view(self.fp,saved,False,self.areas,{})
+        self.assertTrue(blocked_view['can_publish'] and reopened['can_publish'])
+        left_closed=blocked_view['regions'][0]
+        left_open=reopened['regions'][0]
+        self.assertEqual(left_closed['intent'],left_open['intent'])
+        self.assertNotEqual(left_closed['polygons'],left_open['polygons'])
+        projected=ops.shape_of({'polygons':left_open['polygons']},self.fp.size)[0]
+        self.assertTrue(projected.equals(box(0,0,8,4)))
+        self.assertEqual(self.store.writes,[saved])
+        self.assertEqual(left_open['area_id'],'existing')
+
+    async def test_newly_traversable_gap_or_overlap_prevents_save(self):
+        old_fp=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        for edges,issue in (((4,8),'void'),((8,4),'overlap')):
+            with self.subTest(issue=issue):
+                self.msg['regions']=[trace('a','existing',0,edges[0]),trace('b','new-entry',edges[1],12)]
+                api._publish_plan(old_fp,self.msg,self.areas,{})
+                await api.save_room_layout(self.hass,self.conn,self.msg)
+                self.assertIn(f'1 {issue}',self.errors[-1][-1]);self.assert_unchanged()
+
+    async def test_an_area_cannot_be_created_for_an_entirely_blocked_outline(self):
+        blocked=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        self.msg['regions']=[trace('a','existing',0,4),trace('b','new-entry',4,8),trace('c','existing',8,12)]
+        view=api._draft(blocked,{**self.msg,'action':'analyze'},self.areas,{})
+        self.assertEqual(view['issues'],[])
+        self.assertFalse(view['can_publish'])
+        self.assertTrue(view['empty_plan'])
+        self.snapshot['footprint']=blocked
+        self.msg['footprint']=blocked.identity
+        await api.save_room_layout(self.hass,self.conn,self.msg)
+        self.assertIn('currently traversable floor',self.errors[-1][-1]);self.assert_unchanged()
+
+    def test_schema2_migrates_without_guessing_where_its_outline_was_clipped(self):
+        old_fp=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        # Old schema stores only the clipped side of each room.
+        old={**self.old,'schema':2,'signature':'current',
+             'regions':[trace('a','existing',0,4),trace('b','existing',8,12)]}
+        blocked=api._initial_view(old_fp,old,False,self.areas,{})
+        reopened=api._initial_view(self.fp,old,False,self.areas,{})
+        self.assertTrue(api._same_frame(self.snapshot,old))
+        self.assertTrue(blocked['can_publish'])
+        self.assertEqual([i['kind'] for i in reopened['issues']],['void'])
+        self.assertFalse(api._same_frame({**self.snapshot,'context':{'signature':'other'}},old))
+
+    def test_one_trace_assigns_all_enclosed_voids_but_not_outside_or_overlap(self):
+        # Four separated floor patches. The trace encloses the first and most
+        # of the second, straddles its boundary, and overlaps an existing room.
+        fp=adapter.read_footprint(content(8,2,b'\xff\x01\xff\xff\x01\xff\x01\xff'*2))
+        kitchen=trace('kitchen','existing',20,24)
+        for point in kitchen['points']:
+            point['y']*=2
+        base={'action':'trace','first':'dining','new_rooms':[],
+              'regions':[kitchen,
+                         {'id':'dining','area_id':None,'points':[{'x':x,'y':y} for x,y in
+                            ((0,0),(14,0),(14,6),(23,6),(23,8),(0,8))]}]}
+        before=api._draft(fp,base,self.areas,{})
+        self.assertEqual(len(before['regions'][0]['polygons']),3)
+        self.assertIn('overlap',[i['kind'] for i in before['issues']])
+        self.areas['dining_area']=S(id='dining_area',name='Dining Room',floor_id=None)
+        base['regions'][1]['area_id']='dining_area'
+        after=api._draft(fp,{**base,'action':'analyze'},self.areas,{})
+        issues=[(i['kind'],ops.shape_of(i,fp.size)[0]) for i in after['issues']]
+        self.assertEqual(len(after['regions'][0]['polygons']),3)
+        # First island and the included section of the straddling island are no longer voids.
+        for x,y in ((2,2),(10,2)):
+            self.assertFalse(any(s.covers(Point(x,y)) for _,s in issues))
+        for x,y in ((15,2),(30,2)):
+            self.assertTrue(any(k=='void' and s.covers(Point(x,y)) for k,s in issues))
+        self.assertTrue(any(k=='overlap' and s.covers(Point(22,7)) for k,s in issues))
+        self.assertFalse(after['can_publish'])

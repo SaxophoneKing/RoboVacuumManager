@@ -1,16 +1,20 @@
 """Geometry and validation for the Room Editor's admin-only commands."""
 import math
 
-from shapely import union_all
+from shapely import intersection, union_all
 from shapely.geometry import LineString, Point
 from shapely.ops import split
 
-from .room_coverage import Region, analyze, assign_issue, require_complete, resolution_options
+from .room_coverage import Region, _join, _polygons, analyze, edit_issue, require_complete, resolution_options
 from .room_layout import MAX_REGIONS, MAX_VERTICES, _identifier, shape_of, shape_rings, validate_layout
 
 
 def serialize_region(region):
     return {"id": region.id, "area_id": region.area_id, "polygons": shape_rings(region.shape)}
+
+
+def _vertices(polygons):
+    return sum(len(ring) for polygon in polygons for ring in polygon)
 
 
 def request_regions(size, raw, plans, areas, floors, *, allow_missing=False, keep_unused_plans=False):
@@ -22,9 +26,10 @@ def request_regions(size, raw, plans, areas, floors, *, allow_missing=False, kee
 
 
 def describe(footprint, regions, areas, plans):
+    regions = tuple(regions)
     result = analyze(footprint.shape, regions)
     out = []
-    pieces = 0
+    pieces = intent_vertices = 0
     near = max(3, min(24, min(footprint.size) * .025))
     known = (*areas, *plans)
     counts = {"overlap": 0, "void": 0}
@@ -32,24 +37,38 @@ def describe(footprint, regions, areas, plans):
         counts[i.kind] += 1
         choices = resolution_options(result, i.id, known, near)
         polygons = shape_rings(i.shape)
-        pieces += sum(len(ring) for polygon in polygons for ring in polygon)
+        pieces += _vertices(polygons)
         out.append({"id": i.id, "kind": i.kind, "number": counts[i.kind], "polygons": polygons,
                     "rooms": list(choices.suggested_regions), "areas": list(choices.unused_area_ids)})
-    normalized = [serialize_region(r) for r in result.regions]
-    pieces += sum(len(ring) for r in normalized for p in r["polygons"] for ring in p)
-    if pieces > MAX_VERTICES:
+    effective = {r.id: r.shape for r in result.regions}
+    normalized = []
+    for region in sorted(regions, key=lambda r: r.id):
+        intent = shape_rings(region.shape)
+        clipped = shape_rings(effective[region.id]) if region.id in effective else []
+        intent_vertices += _vertices(intent)
+        pieces += _vertices(clipped)
+        normalized.append({"id": region.id, "area_id": region.area_id, "polygons": clipped, "intent": intent})
+    if max(pieces, intent_vertices) > MAX_VERTICES:
         raise ValueError("This map has too many outline vertices to review.")
-    return {"regions": normalized, "issues": out,
-            "can_publish": bool(result.regions and result.can_publish and not footprint.unresolved)}
+    active_areas = {r.area_id for r in result.regions}
+    empty_plan = any(r.area_id in plans and r.area_id not in active_areas for r in regions)
+    return {"regions": normalized, "issues": out, "empty_plan": empty_plan,
+            "can_publish": bool(result.regions and result.can_publish and not footprint.unresolved and not empty_plan)}
 
 
 def resolve(footprint, regions, plans, areas, issue, target_region, target_area, new_id):
     near = max(3, min(24, min(footprint.size) * .025))
     if new_id is not None and not _identifier(new_id):
         raise ValueError("Invalid new region ID.")
-    result = assign_issue(footprint.shape, regions, issue, (*areas, *plans), target_region=target_region,
-                          target_area=target_area, new_region_id=new_id, nearby_limit=near)
-    return describe(footprint, result.regions, areas, plans)
+    edited = edit_issue(footprint.shape, regions, issue, (*areas, *plans), target_region=target_region,
+                        target_area=target_area, new_region_id=new_id, nearby_limit=near)
+    return describe(footprint, edited, areas, plans)
+
+
+def check_trace(footprint, regions, region_id):
+    room = next((r for r in regions if r.id == region_id), None)
+    if room is None or not intersection(footprint.shape, room.shape, grid_size=1e-6).area:
+        raise ValueError("Trace an outline that includes some traversable floor.")
 
 
 def review_edit(footprint, regions, action, first, other, points):
@@ -102,10 +121,12 @@ def review_edit(footprint, regions, action, first, other, points):
         shapes = [union_all([primary, *(p for i, p in enumerate(originals) if i != index)], grid_size=1e-6), secondary]
     else:
         raise ValueError("Unknown room editing action.")
-    rings = [shape_rings(s) for s in shapes]
-    if sum(len(r) for geom in rings for p in geom for r in p) > MAX_VERTICES:
+    intent = [shape_rings(s) for s in shapes]
+    projected = [_join(list(_polygons(intersection(s, footprint.shape, grid_size=1e-6)))) for s in shapes]
+    parts = [shape_rings(s) if not s.is_empty else [] for s in projected]
+    if sum(map(_vertices, (*intent, *parts))) > MAX_VERTICES:
         raise ValueError("The proposed room is too complex to review.")
-    return rings
+    return {"intent": intent, "parts": parts}
 
 
 def check_publish(footprint, regions):
@@ -115,4 +136,8 @@ def check_publish(footprint, regions):
     require_complete(verified)
     if not verified.regions:
         raise ValueError("Publish blocked: no rooms cover the traversable footprint.")
-    return [serialize_region(r) for r in verified.regions]
+    approved = [serialize_region(r) for r in sorted(regions, key=lambda r: r.id) if r.area_id]
+    displayed = [serialize_region(r) for r in verified.regions]
+    if max(sum(_vertices(r["polygons"]) for r in group) for group in (approved, displayed)) > MAX_VERTICES:
+        raise ValueError("This map has too many outline vertices to review.")
+    return approved, {r.id for r in verified.regions}
