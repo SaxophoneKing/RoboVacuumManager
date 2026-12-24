@@ -1,3 +1,3 @@
 """Generated build identity. Do not edit."""
-VERSION = "0.2.2-rc.1"
-BUILD_ID = "34412e1eb9a6cc4cc215"
+VERSION = "0.2.3"
+BUILD_ID = "7fe0597074f2a5ea1d1f"

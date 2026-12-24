@@ -130,11 +130,50 @@ class CacheAdapterTests(unittest.TestCase):
         fp=adapter.read_footprint(content(5,3,bytes([255]*15)))
         shape=box(0,0,12,12).difference(box(4,4,8,8)).union(box(16,0,20,4))
         region=ops.Region('a','a',shape)
-        parts=ops.review_edit(fp,[region],'divide','a',None,[[2,0],[2,12]])
+        parts=ops.review_edit(fp,[region],'divide','a',None,[[2,0],[2,12]])['parts']
         self.assertEqual(len(parts),2)
         self.assertEqual(sum(len(p) for p in parts),3)
         first,s=ops.shape_of({'polygons':parts[0]},fp.size)
         second,s=ops.shape_of({'polygons':parts[1]},fp.size)
         self.assertTrue(first.union(second).equals(shape))
         merged=ops.review_edit(fp,[ops.Region('a','a',first),ops.Region('b','b',second)],'merge','a','b',None)
-        self.assertTrue(ops.shape_of({'polygons':merged[0]},fp.size)[0].equals(shape))
+        self.assertTrue(ops.shape_of({'polygons':merged['intent'][0]},fp.size)[0].equals(shape))
+
+    def test_issue_resolution_never_discards_unrelated_blocked_intent(self):
+        fp=adapter.read_footprint(content(4,1,b'\xff\x01\xff\xff'))
+        a=ops.Region('a','a',box(0,0,10,4))
+        b=ops.Region('b','b',box(8,0,16,4))
+        areas={'a':S(name='A'),'b':S(name='B')}
+        [issue]=ops.describe(fp,[a,b],areas,{})['issues']
+        resolved=ops.resolve(fp,[a,b],{},areas,issue['id'],'b',None,None)
+        self.assertTrue(resolved['can_publish'])
+        left=resolved['regions'][0]
+        self.assertTrue(ops.shape_of({'polygons':left['intent']},fp.size)[0].equals(box(0,0,8,4)))
+        self.assertTrue(ops.shape_of(left,fp.size)[0].equals(box(0,0,4,4)))
+
+    def test_divide_merge_preserve_blocked_strip_in_intent_not_preview(self):
+        fp=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        full=box(0,0,12,4)
+        divided=ops.review_edit(fp,[ops.Region('a','a',full)],'divide','a',None,[[6,0],[6,4]])
+        intent=[ops.shape_of({'polygons':s},fp.size)[0] for s in divided['intent']]
+        floor=[ops.shape_of({'polygons':s},fp.size)[0] for s in divided['parts']]
+        self.assertTrue(intent[0].union(intent[1]).equals(full))
+        self.assertTrue(floor[0].union(floor[1]).equals(fp.shape))
+        merged=ops.review_edit(fp,[ops.Region('a','a',intent[0]),ops.Region('b','b',intent[1])],'merge','a','b',None)
+        self.assertTrue(ops.shape_of({'polygons':merged['intent'][0]},fp.size)[0].equals(full))
+        self.assertTrue(ops.shape_of({'polygons':merged['parts'][0]},fp.size)[0].equals(fp.shape))
+
+    def test_wholly_blocked_existing_room_retains_id_and_geometry(self):
+        blocked=adapter.read_footprint(content(2,1,b'\xff\x01'))
+        reopened=adapter.read_footprint(content(2,1,b'\xff\xff'))
+        rooms=[ops.Region('a','a',box(0,0,4,4)),ops.Region('b','b',box(4,0,8,4))]
+        view=ops.describe(blocked,rooms,{}, {})
+        self.assertTrue(view['can_publish'])
+        self.assertEqual(view['regions'][1]['polygons'],[])
+        intent,active=ops.check_publish(blocked,rooms)
+        self.assertEqual(active,{'a'})
+        self.assertEqual([r['id'] for r in intent],['a','b'])
+        active_view=ops.describe(reopened,rooms,{}, {})
+        self.assertTrue(active_view['can_publish'])
+        self.assertEqual(active_view['regions'][1]['area_id'],'b')
+        self.assertTrue(active_view['regions'][1]['polygons'])

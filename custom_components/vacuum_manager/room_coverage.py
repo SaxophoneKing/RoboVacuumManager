@@ -181,13 +181,14 @@ def resolution_options(coverage, issue_id, known_area_ids, nearby_limit=0):
     return ResolutionOptions(existing, unused)
 
 
-def assign_issue(footprint, regions, issue_id, known_area_ids, *, target_region=None,
-                 target_area=None, new_region_id=None, nearby_limit=0):
+def edit_issue(footprint, regions, issue_id, known_area_ids, *, target_region=None,
+               target_area=None, new_region_id=None, nearby_limit=0):
     """Recompute the patch and eligible destinations; never accept client geometry.
 
     Pass a suggested existing region ID, or an unused Area ID and a fresh
     region ID. A validated pending new Area can be included in known_area_ids
-    by the host; this function never creates Areas or persists anything.
+    by the host. Return the edited *intent*, not the clipped floor. A
+    resolution changes only the verified patch, not unrelated blocked floor.
     """
     regions = tuple(regions)
     current = analyze(footprint, regions)
@@ -199,7 +200,7 @@ def assign_issue(footprint, regions, issue_id, known_area_ids, *, target_region=
     elif target_area not in options.unused_area_ids or not new_region_id or any(r.id == new_region_id for r in regions):
         raise ValueError("Choose an unused Area and a new region ID for this patch.")
     edited = []
-    for room in current.regions:
+    for room in regions:
         if room.id == target_region:
             edited.append(replace(room, shape=_join([room.shape, issue.shape])))
         elif room.id in issue.owners:
@@ -210,4 +211,9 @@ def assign_issue(footprint, regions, issue_id, known_area_ids, *, target_region=
             edited.append(room)
     if target_region is None:
         edited.append(Region(new_region_id, target_area, issue.shape))
-    return analyze(footprint, edited)
+    return tuple(edited)
+
+
+def assign_issue(footprint, regions, issue_id, known_area_ids, **target):
+    """Return the coverage produced by a validated patch assignment."""
+    return analyze(footprint, edit_issue(footprint, regions, issue_id, known_area_ids, **target))
