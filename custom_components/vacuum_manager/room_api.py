@@ -1,4 +1,4 @@
-"""Administrator-only editor API. This module never dispatches vacuum commands."""
+"""Administrator room editor, with local publish before any optional native sync."""
 from asyncio import Lock
 from base64 import b64encode
 import hashlib
@@ -15,6 +15,7 @@ from homeassistant.helpers.storage import Store
 from ._release import BUILD_ID
 from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_UID
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
+from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .room_layout import shape_rings
 from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit, surface_edit
@@ -32,6 +33,10 @@ def setup_room_api(hass):
 
 
 def _context(hass, connection):
+    return _binding_context(hass, connection.user)
+
+
+def _binding_context(hass, user):
     loaded = hass.data.get(DOMAIN)
     entry = hass.config_entries.async_get_entry(loaded.entry_id) if loaded else None
     if not entry:
@@ -44,13 +49,13 @@ def _context(hass, connection):
     entries = reg.entities.values()
     if not selected or not robovac_entries([selected]) or image not in {e.entity_id for e in map_entries(selected, entries)}:
         raise ValueError("The configured vacuum or its map image is no longer available.")
-    if not all(connection.user.permissions.check_entity(eid, POLICY_READ) for eid in (vacuum, image)):
+    if user is not None and not all(user.permissions.check_entity(eid, POLICY_READ) for eid in (vacuum, image)):
         raise ValueError("You cannot read the configured vacuum and map.")
     state = hass.states.get(image)
     if not state or state.state in ("unavailable", "unknown") or not state.attributes.get("entity_picture"):
         raise ValueError("Wait until the configured Roborock map image is available, then reload the editor.")
     active_id = discover(matching_device_entries(selected, entries), vacuum.partition(".")[2]).get("active_map")
-    if active_id and not connection.user.permissions.check_entity(active_id, POLICY_READ):
+    if active_id and user is not None and not user.permissions.check_entity(active_id, POLICY_READ):
         raise ValueError("You cannot read the vacuum’s active map selection.")
     active_state = hass.states.get(active_id) if active_id else None
     active = active_state.state if active_state and active_state.state not in ("unknown", "unavailable") else None
@@ -80,13 +85,18 @@ def _result(hass, context, layout):
             "floors": [{"id": f.floor_id, "name": f.name} for f in floors.values()]}
 
 
-def _current(hass, selected, image_uid):
+def _upstream(hass, selected):
     config = hass.config_entries.async_get_entry(selected.config_entry_id) if selected.config_entry_id else None
     device = dr.async_get(hass).async_get(selected.device_id)
     if (not config or config.domain != UPSTREAM or not device
             or config.entry_id not in device.config_entries):
         raise ValueError("The configured Roborock device or configuration is no longer available.")
-    return select_active_map(getattr(config, "runtime_data", None), device.identifiers, image_uid)
+    runtime = getattr(config, "runtime_data", None)
+    return runtime, device.identifiers
+
+
+def _current(hass, selected, image_uid):
+    return select_active_map(*_upstream(hass, selected), image_uid)
 
 
 def _read(content):
@@ -252,7 +262,15 @@ async def edit_room_layout(hass, connection, msg):
             _binding_valid(snapshot, old, msg)
             areas, floors = _choices(hass)
             retain_empty = _saved_ids(old) if old and _same_frame(snapshot, old) and not msg.get("replace_layout") else ()
-            result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors, retain_empty)
+            if msg['action'] == 'native_preview':
+                def review():
+                    regions, _ = request_regions(snapshot['footprint'].size, msg['regions'], msg['new_rooms'], areas, floors)
+                    return preview_native(snapshot, regions)
+
+                result = await hass.async_add_executor_job(review)
+                result['writer_available'] = callable(hass.data.get(WRITER_KEY))
+            else:
+                result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors, retain_empty)
             _source(hass, snapshot)
     except Exception as err:
         _send_error(connection, msg, err)
@@ -260,7 +278,8 @@ async def edit_room_layout(hass, connection, msg):
     connection.send_result(msg["id"], result)
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/save", **_COMMON})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/save", **_COMMON,
+                                  vol.Optional("sync_native", default=False): bool})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def save_room_layout(hass, connection, msg):
@@ -288,8 +307,19 @@ async def save_room_layout(hass, connection, msg):
             for region in regions:
                 region["area_id"] = created.get(region["area_id"], region["area_id"])
             layout = {"schema": 3, "signature": snapshot["context"]["signature"], "size": list(fp.size),
-                      "footprint": fp.identity, "regions": regions, "revision": old.get("revision", 0) + 1}
+                      "footprint": fp.identity, "regions": regions, "revision": old.get("revision", 0) + 1,
+                      "space_calibration": snapshot["context"]["legacy_signature"],
+                      "native_sync": old.get("native_sync", "not_requested") if old.get("native_sync") == "unconfirmed" else "not_requested"}
             await store.async_save(layout)
+            sync = await sync_after_publish(hass, store, layout, snapshot, connection, msg)
+            if sync != layout["native_sync"]:
+                updated = {**layout, "native_sync": sync}
+                try:
+                    await store.async_save(updated)
+                except Exception:
+                    _LOGGER.warning("The Space layout was saved but its native synchronization status could not be saved")
+                else:
+                    layout = updated
             result = _result(hass, snapshot["context"], layout)
     except Exception as err:
         if created:

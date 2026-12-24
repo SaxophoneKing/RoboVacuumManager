@@ -16,6 +16,8 @@ from .const import (CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_HEIGHT, MAP_UID, MAP_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 
 from .room_api import setup_room_api
+from .space_api import setup_spaces
+from .space_voice import setup_voice
 
 PANEL_PATH = "vacuum-manager-rooms"
 PANEL_ROUTE = f"/vacuum_manager/assets/{VERSION}/{BUILD_ID}/vacuum-manager-rooms.js"
@@ -30,6 +32,7 @@ async def async_setup(hass, config):
         return False
     await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), True) for url, path in paths])
     setup_room_api(hass)
+    setup_spaces(hass)
     websocket_api.async_register_command(hass, websocket_info)
     return True
 
@@ -43,6 +46,7 @@ async def async_setup_entry(hass, entry):
     )
     frontend.add_extra_js_url(hass, CARD_ROUTE)
     hass.data[DOMAIN] = entry
+    await setup_voice(hass)
     return True
 
 

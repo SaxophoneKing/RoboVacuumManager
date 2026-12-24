@@ -211,3 +211,42 @@ test('Home Assistant state redraws keep the active zone shell and handles mounte
     assert.deepEqual(card._zones,[base]);
   }finally{delete globalThis.document;}
 });
+
+test('Spaces sends selected stable IDs in one backend request and honors card dry run', async()=>{
+  const {card,calls}=fixture({preview:false});
+  card._method='spaces';card._spaceData={size:[100,100],revision:8};card._spacePicked=new Set(['dining','kitchen']);
+  card._spaceMode='mop';card._spacePasses=2;card._config.dry_run=true;
+  const messages=[];card._hass.callWS=async msg=>{
+    messages.push(msg);return {dry_run:true,route:'home_assistant_zones',spaces:['Dining','Kitchen'],mode_available:true};
+  };
+  await card._cleanSpaces(false);
+  assert.deepEqual(messages,[{type:'vacuum_manager/spaces/run',spaces:['dining','kitchen'],mode:'mop',passes:2,revision:8,dry_run:true}]);
+  assert.deepEqual(calls,[]);assert.match(card._stateNotice,/Preview: Dining, Kitchen via Home Assistant zones/);
+});
+
+test('Spaces refuses stale-size dispatch and tracks the segment-specific resume command', async()=>{
+  const {card}=fixture({preview:false});
+  card._method='spaces';card._spaceData={size:[101,100],revision:8};card._spacePicked=new Set(['kitchen']);
+  card._spaceMode='vacuum';card._spacePasses=1;
+  let requests=0;card._hass.callWS=async()=>{requests++;return {dry_run:false,route:'native_segments'};};
+  await card._cleanSpaces(false);assert.equal(requests,0);
+  card._spaceData.size=[100,100];await card._cleanSpaces(false);assert.equal(requests,1);
+  assert.equal(card._resumeCommand,'resume_segment_clean');
+});
+
+test('Space polygon uses backend coordinate objects, holes and selection',()=>{
+  const {card}=fixture();
+  function element(){return {attrs:{},dataset:{},children:[],setAttribute(k,v){this.attrs[k]=String(v);},
+    append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;}};}
+  globalThis.document={createElementNS:element};
+  try{
+    card._overlay=element();card._method='spaces';card._spacePicked=new Set(['k']);
+    card._spaceData={size:[100,100],revision:4,spaces:[{name:'Kitchen',id:'k',polygons:[[
+      [{x:0,y:0},{x:10,y:0},{x:0,y:10}], [{x:1,y:1},{x:2,y:1},{x:1,y:2}]
+    ]]}]};
+    card._draw();const [path]=card._overlay.children;
+    assert.equal(path.dataset.space,'k');assert.equal(path.attrs['fill-rule'],'evenodd');
+    assert.match(path.attrs.d,/^M0,0 L10,0 L0,10 Z M1,1 L2,1 L1,2 Z$/);
+    assert.equal(path.children[0].textContent,'Kitchen');
+  }finally{delete globalThis.document;}
+});
