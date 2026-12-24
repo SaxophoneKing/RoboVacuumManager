@@ -1,7 +1,7 @@
 {
   "domain": "vacuum_manager",
   "name": "Vacuum Manager",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "after_dependencies": ["roborock"],
   "codeowners": [],
   "config_flow": true,

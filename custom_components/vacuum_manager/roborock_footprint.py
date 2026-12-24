@@ -12,8 +12,10 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 import struct
 
-from shapely import normalize, union_all
+from shapely import intersection, normalize, union_all
 from shapely.geometry import Polygon, box
+
+from .room_surface import carpet_edges
 
 _PINNED = {
     "python-roborock": "7.26.1",
@@ -25,6 +27,7 @@ _MAX_RENDER = 6 * 1024 * 1024
 _MAX_CELLS = 2_000_000
 _MAX_RUNS = 30_000
 _IMAGE = 2
+_SUBMAP = 17
 _PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
 
 
@@ -37,6 +40,8 @@ class Footprint:
     png: bytes
     scan: int
     unknown: int
+    surface: object | None = None  # optional classified carpet transition lines
+    surface_id: str | None = None
 
     @property
     def unresolved(self):
@@ -87,7 +92,7 @@ def select_active_map(runtime, device_ids, image_uid):
     return flag, content
 
 
-def decode_image_block(raw):
+def decode_image_block(raw, *, with_submap=False):
     """Extract the sole V1 IMAGE block; reject bounds, duplicates, and partial frames."""
     if not isinstance(raw, bytes) or not 20 <= len(raw) <= _MAX_FRAME:
         raise ValueError("Roborock's cached frame is missing or unsupported.")
@@ -95,6 +100,7 @@ def decode_image_block(raw):
     if not 20 <= at <= len(raw):
         raise ValueError("Roborock's cached frame has an unsupported header.")
     image = None
+    submaps = []
     blocks = 0
     while at < len(raw):
         blocks += 1
@@ -113,10 +119,12 @@ def decode_image_block(raw):
             if not width or not height or count != width * height or count > _MAX_CELLS:
                 raise ValueError("Roborock's cached frame has unsupported floor-grid dimensions.")
             image = left, top, width, height, memoryview(raw)[begin:end]
+        if kind == _SUBMAP:
+            submaps.append(count)
         at = end
     if image is None:
         raise ValueError("Roborock's cached frame does not contain a floor grid.")
-    return image
+    return (*image, submaps == [image[2] * image[3]]) if with_submap else image
 
 
 def _cell_kind(code):
@@ -183,7 +191,8 @@ def _robot_no_go(map_data, left, top, height, scale):
 
 def read_footprint(content):
     """Verify the raw grid against the rendered frame and extract traversable floor."""
-    left, top, width, height, cells = decode_image_block(getattr(content, "raw_api_response", None))
+    left, top, width, height, cells, has_surface_grid = decode_image_block(
+        getattr(content, "raw_api_response", None), with_submap=True)
     png = getattr(content, "image_content", None)
     data = getattr(content, "map_data", None)
     image = getattr(data, "image", None)
@@ -214,4 +223,15 @@ def read_footprint(content):
         raise ValueError("This map has no verifiable traversable floor.")
     frame = (left, top, width, height, scale)
     identity = sha256(repr((frame, scan, unknown)).encode() + normalize(floor).wkb).hexdigest()
-    return Footprint(frame, size, floor, identity, png, scan, unknown)
+    # Type 17 is optional; absence, duplicate or mis-sized grids must not
+    # silently label the entire floor as a known surface. Use the pinned
+    # parser's semantic carpet flag, not rendered colors or room names.
+    surface = surface_id = None
+    carpet = getattr(data, "carpet_map", None)
+    if (has_surface_grid and isinstance(carpet, (set, frozenset))
+            and all(type(i) is int and 0 <= i < len(cells) for i in carpet)):
+        surface = carpet_edges(carpet, width, height, scale, lambda i: i not in removed and _CELL_KIND[cells[i]] == 1)
+        if surface is not None:
+            surface = intersection(surface, floor, grid_size=1e-6)
+            surface_id = sha256(normalize(surface).wkb).hexdigest()
+    return Footprint(frame, size, floor, identity, png, scan, unknown, surface, surface_id)

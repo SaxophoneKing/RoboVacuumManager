@@ -4,7 +4,7 @@ import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
 
 class FakeElement {
-  constructor(tag){this.tag=tag;this.children=[];this.attributes={};this.dataset={};}
+  constructor(tag){this.tag=tag;this.children=[];this.attributes={};this.dataset={};this.style={};}
   setAttribute(key,value){this.attributes[key]=String(value);}
   append(...args){this.children.push(...args);}
   replaceChildren(){this.children=[];}
@@ -22,7 +22,7 @@ function editor(){
   });
   const e=Object.create(element.prototype);
   Object.assign(e,{
-    _size:[12,10],_source:{identity:'token',outline:[]},dirty:true,newRooms:[],
+    _size:[12,10],_source:{identity:'token',outline:[]},dirty:true,newRooms:[],surfaceHints:[],
     regions:[{id:'some',area_id:'kitchen',polygons:outline},{id:'unrelated',area_id:'living',polygons:outline}],
     issues:[{id:'issue',kind:'overlap',number:1,rooms:['some'],areas:['unused'],polygons:[[[{x:0,y:0},{x:6,y:0},{x:0,y:6}]]]}],
     testBuild:assets.match(/^\/\/ .+ build (\w+)/)[1],
@@ -40,7 +40,7 @@ test('overlap picker orders involved rooms, divider, unused Areas, then Create N
 
 test('map issue path has the exact same ID and label as its assignment row',()=>{
   const e=editor();e.regions=[];e.selected='issue';e.points=[];
-  const groups=new Map(['footprint','regions','issues','sketch'].map(id=>[id,new FakeElement('g')]));
+  const groups=new Map(['footprint','regions','issues','surface','sketch'].map(id=>[id,new FakeElement('g')]));
   e.q=id=>groups.get(id);
   e._draw();
   const [patch,label]=groups.get('issues').children;
@@ -142,8 +142,37 @@ test('a void still offers the nearby rooms in server order with Area names',()=>
 test('map room numbers skip dormant saved outlines',()=>{
   const e=editor();e.points=[];
   e.regions.splice(1,0,{id:'dormant',area_id:'living',polygons:[],intent:outline});
-  const groups=new Map(['footprint','regions','issues','sketch'].map(id=>[id,new FakeElement('g')]));
+  const groups=new Map(['footprint','regions','issues','surface','sketch'].map(id=>[id,new FakeElement('g')]));
   e.q=id=>groups.get(id);e._draw();
   assert.deepEqual(groups.get('regions').children.filter(n=>n.tag==='text').map(n=>n.textContent),['1','2']);
   assert.equal(groups.get('issues').children[0].attributes['pointer-events'],'fill');
+});
+
+
+test('surface search highlights the current seam and previews the fit without changing the draft',async()=>{
+  const e=editor();
+  e.points=[];e.canPublish=true;e.issues=[];e._source.surfaceId='scan';
+  const current=[{x:5,y:0},{x:5,y:10}],line=[{x:5,y:0},{x:6,y:5},{x:5,y:10}];
+  const hint={id:'fit',rooms:['some','unrelated'],current,line},calls=[];
+  e._hass={callWS:async msg=>{calls.push(msg);return {suggestions:[hint]};}};
+  const groups=new Map(['footprint','regions','issues','surface','sketch','changetitle','changetext',
+    'decisionlabel','change'].map(id=>[id,new FakeElement('g')]));
+  groups.get('change').querySelector=()=>({focus:()=>{}});
+  e.q=id=>groups.get(id);e._render=()=>e._draw();e._setStatus=()=>{};
+  const old=e.regions;
+  await e._findSurface();
+  assert.equal(calls[0].action,'surface_find');assert.equal(calls[0].surface_id,'scan');
+  assert.equal(groups.get('surface').children[0].dataset.surface,'fit');
+  assert.equal(e.pending,undefined);
+  e._offerSurface(hint);
+  assert.equal(e.regions,old);assert.equal(calls.length,1);
+  assert.equal(e._publishable(),false);
+  assert.equal(groups.get('surface').children[0].attributes.points,'5,0 5,10');
+  assert.equal(groups.get('surface').children.at(-1).attributes.points,'5,0 6,5 5,10');
+  let apply;
+  e._update=(regions,plans,args,selected)=>{apply={regions,plans,args,selected};};
+  await e._applyChange();
+  assert.equal(apply.regions,old);assert.equal(apply.args.action,'surface_apply');
+  assert.equal(apply.args.surface_id,'scan');assert.equal(apply.args.surface_hint,'fit');
+  assert.equal(apply.selected,'some');
 });
