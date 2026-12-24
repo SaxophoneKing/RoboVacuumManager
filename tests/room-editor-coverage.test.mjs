@@ -176,3 +176,56 @@ test('surface search highlights the current seam and previews the fit without ch
   assert.equal(apply.args.surface_id,'scan');assert.equal(apply.args.surface_hint,'fit');
   assert.equal(apply.selected,'some');
 });
+
+function surfaceEditor(){
+  const e=editor(),calls=[],elements=new Map();
+  e.points=[];e.canPublish=true;e.issues=[];e._source.surfaceId='scan';
+  e.q=id=>{
+    if(!elements.has(id))elements.set(id,Object.assign(new FakeElement(id),{querySelector:()=>({focus:()=>{}})}));
+    return elements.get(id);
+  };
+  e._point=event=>event.point;e._render=()=>{};e._setStatus=()=>{};
+  const current=[{x:5,y:0},{x:5,y:10}],edge=[{x:4,y:1},{x:4,y:9}];
+  const base={target:'edge-key',rooms:['some','unrelated'],current,edge};
+  e._call=async (_cmd,_regions,_new,msg)=>{
+    calls.push(msg);
+    return {suggestions:msg.surface_shape?[
+      {...base,id:'refit',line:[{x:4,y:0},{x:7,y:3},{x:6,y:8},{x:4,y:10}],shape:msg.surface_shape}
+    ]:[{...base,...(!msg.surface_manual&&{id:'auto-fit',line:edge,shape:'straight'})}]};
+  };
+  return {e,calls};
+}
+
+test('map pick and explicit corner count are replayed on apply; stale preview does not apply',async()=>{
+  const {e,calls}=surfaceEditor();
+  e._beginSurface(false);
+  assert.equal(e.mode,'surface-pick');
+  e._mapClick({point:{x:4,y:5}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(e.mode,null);
+  e._offerSurface(e.surfaceHints[0]);
+  e.q('surfaceshape').value='angled';e.q('surfacecorners').value='2';e._surfaceOptions();
+  const applied=[];e._update=(regions,plans,args)=>applied.push(args);
+  await e._applyChange();assert.equal(applied.length,0);
+  await e._refitSurface();
+  assert.equal(calls[1].surface_target,'edge-key');assert.equal(calls[1].surface_corners,2);
+  assert.equal(e.pending.hint.line.length,4);
+  await e._applyChange();
+  assert.equal(JSON.stringify(applied[0]),JSON.stringify({...calls[1],action:'surface_apply',surface_hint:'refit'}));
+});
+
+test('no-mask manual alignment collects endpoints and requests a preview before applying',async()=>{
+  const {e,calls}=surfaceEditor();e._source.surfaceId=null;
+  e._beginSurface(true);
+  assert.equal(e.mode,'surface-seam');
+  e._mapClick({point:{x:5,y:5}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls[0].surface_manual,true);assert.equal(calls[0].surface_id,undefined);
+  e._offerSurface(e.surfaceHints[0]);assert.equal(e.pending.shape,'straight');
+  await e._refitSurface();assert.equal(calls.length,1);
+  e._mapClick({point:{x:4,y:0}});e._mapClick({point:{x:4,y:10}});
+  await e._refitSurface();assert.equal(calls.length,2);
+  assert.equal(JSON.stringify(calls[1].points),'[[4,0],[4,10]]');
+  assert.equal(calls[1].surface_shape,'straight');
+  assert.equal(e.pending.ready,true);
+});

@@ -1,4 +1,5 @@
 """Offline surface fixtures: raw V1 mask, robust fitting and exclusive transfer."""
+from dataclasses import replace
 import importlib
 import math
 import struct
@@ -62,11 +63,11 @@ class SurfaceTests(unittest.TestCase):
         width, height = 45, 40
         cols = [10 + round(10 * math.sin(math.pi * y / height)) for y in range(height)]
         fp = adapter.read_footprint(fixture(width, height, cols))
-        fit = surface.fit_transition(fp.surface, 4)
+        fit = surface.fit_transition(fp.surface, 4, "curve")
         self.assertGreater(len(fit.coords), 7)
         self.assertLess(len(fit.coords), len(fp.surface.coords))
         self.assertGreater(fit.bounds[2] - fit.bounds[0], 35)
-        self.assertLess(fit.hausdorff_distance(fp.surface), 5)
+        self.assertLess(fit.hausdorff_distance(fp.surface), 1.35 * 4)
         self.assertTrue(fit.is_simple)
 
     def test_draft_alignment_shifts_both_rooms_and_leaves_other_regions_untouched(self):
@@ -79,6 +80,10 @@ class SurfaceTests(unittest.TestCase):
         hints = api._draft(fp, {**base, 'action': 'surface_find'}, areas, {})['suggestions']
         self.assertEqual(len(hints), 1)
         self.assertEqual(hints[0]['rooms'], ['a', 'b'])
+        self.assertEqual(hints[0]['shape'], 'straight')
+        self.assertEqual(len(hints[0]['line']), 2)
+        self.assertTrue(all(abs(p['x']-48) < 1 for p in hints[0]['line']))
+        self.assertNotEqual(hints[0]['line'][0], hints[0]['current'][0])
         args = {**base, 'action': 'surface_apply', 'surface_hint': hints[0]['id']}
         result = api._draft(fp, args, areas, {})
         self.assertTrue(result['can_publish'])
@@ -101,11 +106,12 @@ class SurfaceTests(unittest.TestCase):
         fp = adapter.read_footprint(fixture(w, h, cols))
         a, b = seam_rooms([(49, 0), (66, 60), (70, 88), (65, 127), (49, 160)], *fp.size)
         areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
-        hint, = ops.surface_edit(fp, (a, b), areas, {})['suggestions']
+        hint, = ops.surface_edit(fp, (a, b), areas, {}, mode='curve')['suggestions']
         self.assertGreater(len(hint['line']), 6)
-        self.assertEqual(hint['current'][0], hint['line'][0])
-        self.assertEqual(hint['current'][-1], hint['line'][-1])
-        result = ops.surface_edit(fp, (a, b), areas, {}, hint['id'])
+        self.assertEqual(hint['shape'], 'curve')
+        self.assertEqual(hint['line'][0]['y'], 0)
+        self.assertEqual(hint['line'][-1]['y'], 160)
+        result = ops.surface_edit(fp, (a, b), areas, {}, hint['id'], mode='curve', target=hint['target'])
         self.assertTrue(result['can_publish'])
         self.assertEqual([r['area_id'] for r in result['regions']], ['kitchen', 'dining'])
 
@@ -120,11 +126,95 @@ class SurfaceTests(unittest.TestCase):
         self.assertIsNone(invalid.surface_id)
         self.assertEqual(invalid.identity, fp.identity)
 
-    def test_ambiguous_parallel_edges_not_offered(self):
+    def test_parallel_edges_detected_but_perpendicular_crossing_is_not(self):
         old = LineString([(32, 0), (32, 72)])
         tracks = MultiLineString([[(29, 0), (29, 72)], [(35, 0), (35, 72)]])
-        self.assertIsNone(surface._candidate(old, tracks, 4))
-        self.assertIsNone(surface._candidate(old, LineString([(0, 35), (70, 35)]), 4))
+        self.assertEqual(len(list(surface._scan_matches(old, tracks, 4, None))), 2)
+        self.assertFalse(list(surface._scan_matches(old, LineString([(0, 35), (70, 35)]), 4, None)))
+
+    def test_auto_straight_for_a_noisy_diagonal_with_outlier_and_moved_joins(self):
+        cols = [12 + y // 3 + (y == 19)*3 - (y % 8 == 4) for y in range(44)]
+        fp = adapter.read_footprint(fixture(48, 44, cols))
+        a, b = seam_rooms([(45, 0), (62, 44), (70, 90), (80, 130), (113, 176)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        hint, = ops.surface_edit(fp, (a, b), areas, {})['suggestions']
+        self.assertEqual(hint['shape'], 'straight')
+        self.assertEqual(len(hint['line']), 2)
+        x0, x1 = (p['x'] for p in hint['line'])
+        self.assertAlmostEqual(x1 - x0, 44*4/3, delta=4)
+        self.assertTrue(ops.surface_edit(fp, (a, b), areas, {}, hint['id'], target=hint['target'])['can_publish'])
+
+    def test_picking_partial_edge_extends_one_straight_segment_without_tapers(self):
+        fp = adapter.read_footprint(fixture(32, 60, [12]*60))
+        fp = replace(fp, surface=LineString([(48, 70), (48, 132)]), surface_id='partial')
+        a, b = seam_rooms([(52, 0), (52, 240)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        self.assertEqual(ops.surface_edit(fp, (a, b), areas, {})['suggestions'], [])
+        hint, = ops.surface_edit(fp, (a, b), areas, {}, picked=[48, 100])['suggestions']
+        self.assertEqual(hint['edge'], [{'x':48, 'y':70}, {'x':48, 'y':132}])
+        self.assertEqual(hint['line'], [{'x':48, 'y':0}, {'x':48, 'y':240}])
+        self.assertTrue(ops.surface_edit(fp, (a, b), areas, {}, hint['id'], picked=[48, 100],
+                                         target=hint['target'])['can_publish'])
+
+    def test_pick_lists_ambiguous_edges_instead_of_choosing_one(self):
+        fp = adapter.read_footprint(fixture(26, 28, [12]*28))
+        fp = replace(fp, surface=MultiLineString([[(40,0),(40,112)], [(48,0),(48,112)]]), surface_id='dual')
+        a, b = seam_rooms([(44, 0), (44, 112)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        self.assertFalse(ops.surface_edit(fp, (a, b), areas, {})['suggestions'])
+        hints = ops.surface_edit(fp, (a, b), areas, {}, picked=[47, 50])['suggestions']
+        self.assertEqual([h['edge'][0]['x'] for h in hints], [48, 40])
+        self.assertNotEqual(hints[0]['target'], hints[1]['target'])
+
+    def test_exact_corner_override_and_matching_preview_arguments_for_apply(self):
+        fp = adapter.read_footprint(fixture(38, 36, [12]*36))
+        fp = replace(fp, surface=LineString([(48,0),(48,40),(65,80),(65,144)]), surface_id='angled')
+        a, b = seam_rooms([(53, 0), (52, 40), (59, 80), (61, 144)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        args = {'mode':'angled', 'corners':2, 'picked':[53,48]}
+        hint, = ops.surface_edit(fp, (a, b), areas, {}, **args)['suggestions']
+        self.assertEqual(hint['shape'], 'angled')
+        self.assertEqual(len(hint['line']), 4)
+        with self.assertRaisesRegex(ValueError, 'no longer current'):
+            ops.surface_edit(fp, (a, b), areas, {}, hint['id'], **{**args, 'corners':1})
+        self.assertTrue(ops.surface_edit(fp, (a, b), areas, {}, hint['id'], target=hint['target'], **args)['can_publish'])
+
+    def test_manual_angled_preview_and_apply_without_a_carpet_mask(self):
+        fp = adapter.read_footprint(fixture(30, 30, [12]*30, mask=False))
+        a, b = seam_rooms([(52, 0), (52, 120)], *fp.size)
+        areas = {r.area_id: S(name=r.area_id) for r in (a, b)}
+        old = {'regions':[ops.serialize_region(r) for r in (a, b)], 'new_rooms':[],
+               'action':'surface_find', 'surface_manual':True, 'surface_pick':[52, 60]}
+        seam, = api._draft(fp, old, areas, {})['suggestions']
+        self.assertNotIn('id', seam)
+        args = {**old, 'surface_shape':'angled', 'surface_corners':2, 'surface_target':seam['target'],
+                'points':[[48,1],[58,30],[57,90],[49,119]]}
+        hint, = api._draft(fp, args, areas, {})['suggestions']
+        self.assertEqual(hint['shape'], 'angled')
+        self.assertEqual(len(hint['line']), 4)
+        self.assertEqual([hint['line'][i]['y'] for i in (0,3)], [0,120])
+        result = api._draft(fp, {**args,'action':'surface_apply','surface_hint':hint['id']}, areas, {})
+        self.assertTrue(result['can_publish'])
+        self.assertEqual([r['area_id'] for r in result['regions']], ['kitchen', 'dining'])
+        with self.assertRaisesRegex(ValueError, 'within the map'):
+            api._draft(fp, {**args, 'surface_pick':[-1, 5]}, areas, {})
+        with self.assertRaisesRegex(ValueError, 'both endpoints'):
+            api._draft(fp, {**args, 'points':[[48,1],[49,119]]}, areas, {})
+
+    def test_manual_straight_fixes_three_room_join(self):
+        fp = adapter.read_footprint(fixture(30, 30, [12]*30, mask=False))
+        a, _ = seam_rooms([(53, 0), (52, 55), (54,90), (53, 120)], *fp.size)
+        a = replace(a, shape=a.shape.intersection(box(0,0,120,84)))
+        c = ops.Region('c', 'hall', box(0,84,120,120))
+        b = ops.Region('b', 'dining', fp.shape.difference(a.shape.union(c.shape)))
+        areas = {r.area_id:S(name=r.area_id) for r in (a,b,c)}
+        ctx = {'manual':True,'picked':[52,42]}
+        seam, = ops.surface_edit(fp, (a,b,c), areas, {}, **ctx)['suggestions']
+        args = {**ctx,'mode':'straight','target':seam['target'],'points':[[48,1],[48,83]]}
+        hint, = ops.surface_edit(fp, (a,b,c), areas, {}, **args)['suggestions']
+        self.assertEqual(hint['current'][-1], hint['line'][-1])
+        self.assertEqual(len(hint['line']), 2)
+        self.assertTrue(ops.surface_edit(fp, (a,b,c), areas, {}, hint['id'], **args)['can_publish'])
 
     def test_cannot_transfer_through_a_blocked_hole(self):
         fp = S(shape=box(0, 0, 20, 40).difference(box(11, 19, 14, 21)))

@@ -162,16 +162,38 @@ def check_publish(footprint, regions, *, retain_empty=()):
     return approved, effective_ids
 
 
-def surface_edit(footprint, regions, areas, plans, requested=None, *, retain_empty=()):
-    if footprint.surface_id is None:
+def surface_edit(footprint, regions, areas, plans, requested=None, *, retain_empty=(),
+                 picked=None, mode="auto", corners=1, target=None, manual=False, points=()):
+    def coordinate(p):
+        if (not isinstance(p, (list, tuple)) or len(p) != 2
+                or any(type(v) not in (float, int) or not 0 <= v <= bound
+                       for v, bound in zip(p, footprint.size, strict=True))):
+            raise ValueError("Mark a point within the map.")
+        return p
+
+    if mode not in ("auto", "straight", "curve", "angled") or type(corners) is not int or not 1 <= corners <= 5:
+        raise ValueError("Select a valid shape and between one and five corners.")
+    if picked is not None:
+        picked = Point(coordinate(picked))
+    if len(points) > 7 or points and (not manual or target is None):
+        raise ValueError("Select a shared boundary before marking its replacement points.")
+    points = tuple(coordinate(p) for p in points)
+    if manual and picked is None:
+        raise ValueError("Pick a shared boundary on the map first.")
+    if not manual and footprint.surface_id is None:
         raise ValueError("No usable carpet scan is available in this cached map.")
     before = analyze(footprint.shape, regions)
     if footprint.unresolved or not before.can_publish:
         raise ValueError("Resolve coverage issues before aligning room boundaries.")
     by_id = {r.id: r for r in regions}
     hints = []
-    for hint in suggestions(footprint, before.regions):
-        if requested is not None and hint["id"] != requested:
+    for hint in suggestions(footprint, before.regions, picked=picked, mode=mode, corners=corners,
+                            target=target, manual=manual, points=points):
+        if requested is not None and hint.get("id") != requested:
+            continue
+        if not hint.get("id"):
+            if target or picked is not None:
+                hints.append(hint)
             continue
         a, b = (by_id[r] for r in hint["rooms"])
         try:
@@ -186,10 +208,16 @@ def surface_edit(footprint, regions, areas, plans, requested=None, *, retain_emp
         except (GEOSException, ValueError):
             if requested is not None:
                 raise ValueError("The alignment no longer preserves both rooms and complete floor coverage. Nothing changed.") from None
+            if target or picked is not None:
+                hint.pop("id", None)
+                hint.update(line=[], shape=None, reason="This fit would change more than the selected seam or leave invalid room coverage. Try a different shape or redraw the joins.")
+                hints.append(hint)
             continue
         if requested is not None:
             return result
         hints.append(hint)
     if requested is not None:
         raise ValueError("The surface suggestion is no longer current. Check for surface changes again.")
+    if picked is not None:
+        hints.sort(key=lambda h: LineString([(p['x'], p['y']) for p in h['edge'] or h['current']]).distance(picked))
     return {"suggestions": hints}
