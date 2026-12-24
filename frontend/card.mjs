@@ -1,4 +1,4 @@
-import {chooseCalibration,corners,zoneEdgePadding,addZoneInView,dragZone,zonePayload,transportFor,transportAllowed,mapGuard} from './geometry.mjs';
+import {chooseCalibration,corners,zoneEdgePadding,addZoneInView,prepareZoneDrag,zonePayload,transportFor,transportAllowed,mapGuard} from './geometry.mjs';
 
 const BUILD = Object.freeze({version:'__VM_VERSION__',id:'__VM_BUILD_ID__'});
 const ALLOWED = new Set(['idle','docked']);
@@ -77,7 +77,7 @@ class VacuumManagerCard extends HTMLElement {
     this._map.addEventListener('pointermove',e=>this._pointerMove(e));
     this._map.addEventListener('pointerup',e=>this._pointerUp(e));
     for(const name of ['pointercancel','lostpointercapture']) this._map.addEventListener(name,e=>{
-      if(this._gesture?.id===e.pointerId){this._gesture=null;this._draw();}
+      if(this._gesture?.id===e.pointerId){this._gesture=null;this._render();}
     });
     this.shadowRoot.querySelectorAll('[data-zoom]').forEach(b=>b.onclick=()=>this._changeZoom(b.dataset.zoom));
     this._q('.lock').onclick=()=>{this._gesture=null;this._panMode=!this._panMode;this._render();};
@@ -166,21 +166,21 @@ class VacuumManagerCard extends HTMLElement {
   _changeZoom(op){
     if(!this._size)return;
     this._gesture=null;
-    if(op==='reset'){this._resetView();this._draw();return;}
+    if(op==='reset'){this._resetView();this._render();return;}
     const zoom=Math.max(1,Math.min(4,this._zoom*(op==='in'?1.35:1/1.35)));
     const {x,y,w,h}=this._view;
     const nw=this._size.w/zoom, nh=this._size.h/zoom;
     this._zoom=zoom;this._view={x:x+(w-nw)/2,y:y+(h-nh)/2,w:nw,h:nh};
-    this._boundView();this._setView();this._draw();
+    this._boundView();this._setView();this._render();
   }
   _boundView(){
     const v=this._view;
     v.x=Math.min(Math.max(0,v.x),this._size.w-v.w);
     v.y=Math.min(Math.max(0,v.y),this._size.h-v.h);
   }
-  _point(e){
-    const ctm=this._map.getScreenCTM();if(!ctm)return null;
-    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(ctm.inverse());
+  _point(e,inverse){
+    if(!inverse)return null;
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(inverse);
     return Number.isFinite(p.x)&&Number.isFinite(p.y)?p:null;
   }
   _canEditZones(){
@@ -197,77 +197,94 @@ class VacuumManagerCard extends HTMLElement {
   }
   _pointerDown(e){
     if(!this._size||this._imageError||this._gesture||e.button!==0||!e.isPrimary)return;
-    const p=this._point(e);if(!p)return;
+    const matrix=this._map.getScreenCTM();if(!matrix)return;
+    const inverse=matrix.inverse(), p=this._point(e,inverse);if(!p)return;
     if(this._panMode){
       if(p.x<0||p.y<0||p.x>this._size.w||p.y>this._size.h)return;
-      this._gesture={id:e.pointerId,pan:true,base:{...this._view},scale:this._map.getScreenCTM().a,sx:e.clientX,sy:e.clientY};
+      this._gesture={id:e.pointerId,pan:true,base:{...this._view},scale:matrix.a,sx:e.clientX,sy:e.clientY};
     }else{
       const hit=e.target.closest('[data-zone]');
       if(!hit||!this._canEditZones())return;
       const index=Number(hit.dataset.zone), base=this._zones[index];
       if(!base)return;
+      const corner=hit.dataset.corner===undefined?null:Number(hit.dataset.corner);
+      const toRobot=this._toRobot;
       this._selectedZone=index;
-      this._gesture={id:e.pointerId,index,base,draft:base,anchor:this._toRobot(p),
-        corner:hit.dataset.corner===undefined?null:Number(hit.dataset.corner)};
+      // Freeze the mapping and the pointer's original offset for this gesture.
+      this._gesture={id:e.pointerId,index,base,draft:base,inverse,toRobot,
+        anchor:toRobot(p), scale:Math.hypot(matrix.a,matrix.b||0)||1, fit:prepareZoneDrag(base,corner,this._toMap,this._size)};
     }
-    e.preventDefault();this._map.setPointerCapture(e.pointerId);this._draw();
-  }
-  _zoneDragAt(e,g){
-    const p=this._point(e);
-    if(!p)return g.draft;
-    const robot=this._toRobot(p);
-    return dragZone(g.base,{x:robot.x-g.anchor.x,y:robot.y-g.anchor.y},g.corner,this._toMap,this._size);
+    e.preventDefault();this._map.setPointerCapture(e.pointerId);this._render();
   }
   _pointerMove(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     if(g.pan){
       this._view={...g.base,x:g.base.x-(e.clientX-g.sx)/g.scale,y:g.base.y-(e.clientY-g.sy)/g.scale};
       this._boundView();this._setView();this._draw();
-    }else if(this._canEditZones()&&this._zones[g.index]===g.base){g.draft=this._zoneDragAt(e,g);this._draw();}
+    }else if(this._canEditZones()&&this._zones[g.index]===g.base){
+      const p=this._point(e,g.inverse);if(!p)return;
+      const robot=g.toRobot(p), next=g.fit({x:robot.x-g.anchor.x,y:robot.y-g.anchor.y},g.draft);
+      if(next.some((value,i)=>value!==g.draft[i])){g.draft=next;this._draw();}
+    }
   }
   _pointerUp(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     this._gesture=null;
     if(!g.pan&&this._canEditZones()&&this._zones[g.index]===g.base){
-      const zone=this._zoneDragAt(e,g);
+      // Release events can carry a different point. Commit the outline last drawn.
+      const zone=g.draft;
       if(zone.some((value,i)=>value!==g.base[i])){this._zones[g.index]=zone;this._preview='';this._say('');}
     }
     this._render();
   }
   _draw(){
-    this._overlay.replaceChildren();
-    if(!this._size||!this._toMap)return;
+    if(!this._size||!this._toMap){
+      this._overlay.replaceChildren();this._overlayKey=null;return;
+    }
     const editing=!this._panMode&&this._canEditZones();
     const selected=this._zones[this._selectedZone]?this._selectedZone:this._zones.length-1;
+    const key=`${this._zones.length}:${selected}:${editing}:${this._size.w}`;
+    if(this._overlayKey!==key){
+      // Keep shapes and hit targets mounted throughout a drag or state update.
+      this._overlayKey=key;
+      const shapes=[], labels=[], handles=[];
+      this._zoneViews=this._zones.map((_,i)=>{
+        const shape=svg('polygon'), label=svg('text'), controls=[];
+        shape.setAttribute('fill',i===selected?'#40b6ff66':'#40b6ff40');
+        shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width',i===selected?'2.5':'1.5');shape.setAttribute('vector-effect','non-scaling-stroke');
+        shape.dataset.zone=String(i);shapes.push(shape);
+        for(const [k,v] of Object.entries({class:'zone-label','text-anchor':'middle','dominant-baseline':'central',fill:'white',stroke:'#123','paint-order':'stroke fill','font-size':Math.max(9,this._size.w/40)}))label.setAttribute(k,v);
+        label.textContent=String(i+1);labels.push(label);
+        if(editing&&i===selected)for(let corner=0;corner<4;corner++){
+          const handle=svg('circle'), dot=svg('circle');
+          handle.dataset.zone=String(i);handle.dataset.corner=String(corner);
+          handle.setAttribute('class','zone-handle');handle.setAttribute('fill','transparent');
+          for(const [k,v] of Object.entries({fill:'#e5f8ff',stroke:'#126386','stroke-width':1.5,'pointer-events':'none','vector-effect':'non-scaling-stroke'}))dot.setAttribute(k,v);
+          controls.push({handle,dot});handles.push(handle,dot);
+        }
+        return {shape,label,controls};
+      });
+      this._overlay.replaceChildren();this._overlay.append(...shapes,...labels,...handles);
+    }
     const g=this._gesture;
-    const shapes=[], labels=[], handles=[];
+    const matrix=g&&!g.pan?null:this._map.getScreenCTM();
+    const scale=(g&&!g.pan&&g.scale)||Math.hypot(matrix?.a||0,matrix?.b||0)||1;
     for(const [i,z] of this._zones.entries()){
+      const {shape,label,controls}=this._zoneViews[i];
       const ps=corners(g&&!g.pan&&g.index===i&&editing&&g.base===z?g.draft:z).map(this._toMap);
-      const shape=svg('polygon'), label=svg('text');
-      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));shape.setAttribute('fill',i===selected?'#40b6ff66':'#40b6ff40');
-      shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width',i===selected?'2.5':'1.5');shape.setAttribute('vector-effect','non-scaling-stroke');
-      shape.dataset.zone=String(i);shapes.push(shape);
-      label.setAttribute('class','zone-label');
+      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));
       label.setAttribute('x',ps.reduce((n,p)=>n+p.x,0)/4);label.setAttribute('y',ps.reduce((n,p)=>n+p.y,0)/4);
-      label.setAttribute('text-anchor','middle');label.setAttribute('dominant-baseline','central');
-      label.setAttribute('fill','white');label.setAttribute('stroke','#123');label.setAttribute('paint-order','stroke fill');
-      label.setAttribute('font-size',Math.max(9,this._size.w/40));label.textContent=String(i+1);labels.push(label);
-      if(editing&&i===selected){
-        const scale=Math.abs(this._map.getScreenCTM()?.a||1);
+      if(controls.length){
         const spacing=Math.min(...ps.map((p,j)=>Math.hypot(p.x-ps[(j+1)%4].x,p.y-ps[(j+1)%4].y)));
         const radius=Math.min(13/scale,spacing/4);
-        for(const [corner,p] of ps.entries()){
-          const handle=svg('circle'), opposite=ps[(corner+2)%4];
-          handle.dataset.zone=String(i);handle.dataset.corner=String(corner);
+        for(const [corner,{handle,dot}] of controls.entries()){
+          const p=ps[corner], opposite=ps[(corner+2)%4];
           handle.dataset.diagonal=(opposite.x-p.x)*(opposite.y-p.y)>=0?'nwse':'nesw';
-          for(const [k,v] of Object.entries({class:'zone-handle',cx:p.x,cy:p.y,r:radius,fill:'transparent'}))handle.setAttribute(k,v);
-          const dot=svg('circle');
-          for(const [k,v] of Object.entries({cx:p.x,cy:p.y,r:Math.min(5.5/scale,radius),fill:'#e5f8ff',stroke:'#126386','stroke-width':1.5,'pointer-events':'none','vector-effect':'non-scaling-stroke'}))dot.setAttribute(k,v);
-          handles.push(handle,dot);
+          handle.setAttribute('cx',p.x);handle.setAttribute('cy',p.y);handle.setAttribute('r',radius);
+          dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);dot.setAttribute('r',Math.min(5.5/scale,radius));
         }
       }
     }
-    this._overlay.append(...shapes,...labels,...handles);
   }
   _guard(){
     if(!this._ready()) return 'Card and integration builds do not match.';

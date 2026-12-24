@@ -1,4 +1,4 @@
-// Vacuum Manager 0.1.1 / build 9eb487c3c79c5c5e9be9
+// Vacuum Manager 0.1.2 / build f872b41fbfde8cdaed45
 (() => {
 // Pure affine transform and zone encoding. Coordinates are in source image pixels
 // and Roborock's native coordinate units, respectively.
@@ -67,27 +67,99 @@ function addZoneInView(view,index,toRobot,toMap,size){
   return zoneFromPixels({x:cx-halfW,y:cy-halfH},{x:cx+halfW,y:cy+halfH},toRobot,toMap,size);
 }
 
-function dragZone(base,delta,corner,toMap,size){
-  if(!validZone(base,toMap,size)||!Number.isFinite(delta.x)||!Number.isFinite(delta.y))return base;
-  const at=(ratio)=>{
-    const dx=Math.round(delta.x*ratio),dy=Math.round(delta.y*ratio);
-    const [x1,y1,x2,y2]=base;
-    if(corner===null)return [x1+dx,y1+dy,x2+dx,y2+dy];
-    // Keep the opposite corner fixed and prevent handles from flipping sides.
-    return [corner===0||corner===3?Math.min(x2-MIN_SIDE,x1+dx):x1,
-      corner===0||corner===1?Math.min(y2-MIN_SIDE,y1+dy):y1,
-      corner===1||corner===2?Math.max(x1+MIN_SIDE,x2+dx):x2,
-      corner===2||corner===3?Math.max(y1+MIN_SIDE,y2+dy):y2];
+// In the two-dimensional drag space, every affine map-edge and fixed-corner
+// constraint is linear. Project onto the feasible region instead of backing
+// off one shared ratio: the handle can slide along an edge it has reached.
+function constrainDrag(base, toMap, size, mx, my, moving) {
+  const pad=zoneEdgePadding(size), planes=[];
+  const add=(x,y,limit)=>{
+    const length=Math.hypot(x,y);
+    if(length>1e-12)planes.push({x:x/length,y:y/length,limit:limit/length});
   };
-  const target=at(1);
-  if(validZone(target,toMap,size))return target;
-  // Reaching the limit should feel like hitting an edge, not losing the box.
-  let lo=0,hi=1,best=base;
-  for(let i=0;i<24;i++){
-    const mid=(lo+hi)/2, trial=at(mid);
-    if(validZone(trial,toMap,size)){best=trial;lo=mid;}else hi=mid;
+  const rim=corners(base).map(toMap), image=corners([0,0,size.w,size.h]);
+  const origin=toMap({x:0,y:0}), unitX=toMap({x:1,y:0}), unitY=toMap({x:0,y:1});
+  const ux=unitX.x-origin.x, uy=unitX.y-origin.y;
+  const vx=unitY.x-origin.x, vy=unitY.y-origin.y;
+  for(const [i,p] of rim.entries()){
+    const a=mx[i], b=my[i];
+    add(a*ux,b*vx,size.w+pad-p.x); add(-a*ux,-b*vx,p.x+pad);
+    add(a*uy,b*vy,size.h+pad-p.y); add(-a*uy,-b*vy,p.y+pad);
+  }
+  // A fixed opposite corner already overlaps the image for many resizes.
+  // Retain actual polygon overlap in every case, including a box partly off
+  // a rotated image corner. SAT extrema stay on the same corners while the
+  // robot-axis rectangle keeps its orientation and positive side lengths.
+  for(const [x,y] of [[1,0],[0,1],[-uy,ux],[-vy,vx]]){
+    const length=Math.hypot(x,y), ax=x/length, ay=y/length;
+    const dot=p=>p.x*ax+p.y*ay;
+    const r=rim.map(dot), q=image.map(dot);
+    const lo=r.indexOf(Math.min(...r)), hi=r.indexOf(Math.max(...r));
+    const u=ux*ax+uy*ay, v=vx*ax+vy*ay;
+    add(mx[lo]*u,my[lo]*v,Math.max(...q)-r[lo]-1e-7);
+    add(-mx[hi]*u,-my[hi]*v,r[hi]-Math.min(...q)-1e-7);
+  }
+  if(!moving){
+    const [x1,y1,x2,y2]=base;
+    add(mx[0]-mx[1],0,x2-x1-MIN_SIDE);
+    add(0,my[0]-my[2],y2-y1-MIN_SIDE);
+  }
+  return planes;
+}
+
+function nearestDragPoint(target,planes){
+  const inside=(x,y)=>planes.every(p=>p.x*x+p.y*y<=p.limit+1e-6);
+  if(inside(target.x,target.y))return target;
+  let best=null, distance=Infinity;
+  const consider=(x,y)=>{
+    const d=Math.hypot(x-target.x,y-target.y);
+    if(d<distance&&inside(x,y)){best={x,y};distance=d;}
+  };
+  // The closest point is on a single edge or at a vertex of the region.
+  for(const [i,p] of planes.entries()){
+    const d=p.x*target.x+p.y*target.y-p.limit;
+    consider(target.x-d*p.x,target.y-d*p.y);
+    for(let j=0;j<i;j++){
+      const q=planes[j], det=p.x*q.y-p.y*q.x;
+      if(Math.abs(det)>1e-10)consider((p.limit*q.y-p.y*q.limit)/det,(p.x*q.limit-p.limit*q.x)/det);
+    }
   }
   return best;
+}
+
+function prepareZoneDrag(base,corner,toMap,size){
+  const moving=corner===null;
+  const left=corner===0||corner===3, top=corner===0||corner===1;
+  if((!moving&&(!Number.isInteger(corner)||corner<0||corner>3))||!validZone(base,toMap,size))return (_delta,last=base)=>last;
+  const mx=moving?[1,1,1,1]:[+left,+!left,+!left,+left];
+  const my=moving?[1,1,1,1]:[+top,+top,+!top,+!top];
+  const [x1,y1,x2,y2]=base;
+  const at=(x,y)=>[x1+mx[0]*x,y1+my[0]*y,x2+mx[1]*x,y2+my[2]*y];
+  let planes;
+  return (delta,last=base)=>{
+    if(!Number.isFinite(delta.x)||!Number.isFinite(delta.y))return last;
+    const dx=Math.round(delta.x), dy=Math.round(delta.y);
+    const target=at(dx,dy);
+    if(validZone(target,toMap,size))return target;
+    planes??=constrainDrag(base,toMap,size,mx,my,moving);
+    // A constraint may reduce requested motion, but must not turn an
+    // outward resize into a shrink in order to gain more along the other axis.
+    const minX=Math.min(0,dx), maxX=Math.max(0,dx), minY=Math.min(0,dy), maxY=Math.max(0,dy);
+    const limited=[...planes,{x:1,y:0,limit:maxX},{x:-1,y:0,limit:-minX},
+      {x:0,y:1,limit:maxY},{x:0,y:-1,limit:-minY}];
+    const point=nearestDragPoint({x:dx,y:dy},limited);
+    if(!point)return last;
+    // The device takes integers. At a tight edge, rounding outward can
+    // violate a constraint; use a nearby valid integer or keep the last draft.
+    let best=last, distance=Infinity;
+    for(let dx=-2;dx<=2;dx++)for(let dy=-2;dy<=2;dy++){
+      const x=Math.round(point.x)+dx, y=Math.round(point.y)+dy;
+      const d=Math.hypot(x-point.x,y-point.y);
+      if(x<minX||x>maxX||y<minY||y>maxY)continue;
+      const candidate=at(x,y);
+      if(d<distance&&validZone(candidate,toMap,size)){best=candidate;distance=d;}
+    }
+    return best;
+  };
 }
 
 function zonePayload(zones,repeats) {
@@ -135,7 +207,7 @@ function chooseCalibration(reported, local) {
 }
 
 
-const BUILD = Object.freeze({version:'0.1.1',id:'9eb487c3c79c5c5e9be9'});
+const BUILD = Object.freeze({version:'0.1.2',id:'f872b41fbfde8cdaed45'});
 const ALLOWED = new Set(['idle','docked']);
 const LABELS = {play:'Clean selected zones',pause:'Pause',resume:'Resume zone clean',stop:'Stop',return_to_base:'Return to dock',locate:'Locate',add:'Add Zone',undo:'Undo zone',clear:'Clear zones',pan:'Pan map',draw:'Draw zones'};
 const ICONS = {play:'play',pause:'pause',resume:'play',stop:'stop',return_to_base:'home-map-marker',locate:'map-marker',add:'plus',undo:'undo',clear:'close',pan:'lock',draw:'lock-open-variant'};
@@ -212,7 +284,7 @@ class VacuumManagerCard extends HTMLElement {
     this._map.addEventListener('pointermove',e=>this._pointerMove(e));
     this._map.addEventListener('pointerup',e=>this._pointerUp(e));
     for(const name of ['pointercancel','lostpointercapture']) this._map.addEventListener(name,e=>{
-      if(this._gesture?.id===e.pointerId){this._gesture=null;this._draw();}
+      if(this._gesture?.id===e.pointerId){this._gesture=null;this._render();}
     });
     this.shadowRoot.querySelectorAll('[data-zoom]').forEach(b=>b.onclick=()=>this._changeZoom(b.dataset.zoom));
     this._q('.lock').onclick=()=>{this._gesture=null;this._panMode=!this._panMode;this._render();};
@@ -301,21 +373,21 @@ class VacuumManagerCard extends HTMLElement {
   _changeZoom(op){
     if(!this._size)return;
     this._gesture=null;
-    if(op==='reset'){this._resetView();this._draw();return;}
+    if(op==='reset'){this._resetView();this._render();return;}
     const zoom=Math.max(1,Math.min(4,this._zoom*(op==='in'?1.35:1/1.35)));
     const {x,y,w,h}=this._view;
     const nw=this._size.w/zoom, nh=this._size.h/zoom;
     this._zoom=zoom;this._view={x:x+(w-nw)/2,y:y+(h-nh)/2,w:nw,h:nh};
-    this._boundView();this._setView();this._draw();
+    this._boundView();this._setView();this._render();
   }
   _boundView(){
     const v=this._view;
     v.x=Math.min(Math.max(0,v.x),this._size.w-v.w);
     v.y=Math.min(Math.max(0,v.y),this._size.h-v.h);
   }
-  _point(e){
-    const ctm=this._map.getScreenCTM();if(!ctm)return null;
-    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(ctm.inverse());
+  _point(e,inverse){
+    if(!inverse)return null;
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(inverse);
     return Number.isFinite(p.x)&&Number.isFinite(p.y)?p:null;
   }
   _canEditZones(){
@@ -332,77 +404,94 @@ class VacuumManagerCard extends HTMLElement {
   }
   _pointerDown(e){
     if(!this._size||this._imageError||this._gesture||e.button!==0||!e.isPrimary)return;
-    const p=this._point(e);if(!p)return;
+    const matrix=this._map.getScreenCTM();if(!matrix)return;
+    const inverse=matrix.inverse(), p=this._point(e,inverse);if(!p)return;
     if(this._panMode){
       if(p.x<0||p.y<0||p.x>this._size.w||p.y>this._size.h)return;
-      this._gesture={id:e.pointerId,pan:true,base:{...this._view},scale:this._map.getScreenCTM().a,sx:e.clientX,sy:e.clientY};
+      this._gesture={id:e.pointerId,pan:true,base:{...this._view},scale:matrix.a,sx:e.clientX,sy:e.clientY};
     }else{
       const hit=e.target.closest('[data-zone]');
       if(!hit||!this._canEditZones())return;
       const index=Number(hit.dataset.zone), base=this._zones[index];
       if(!base)return;
+      const corner=hit.dataset.corner===undefined?null:Number(hit.dataset.corner);
+      const toRobot=this._toRobot;
       this._selectedZone=index;
-      this._gesture={id:e.pointerId,index,base,draft:base,anchor:this._toRobot(p),
-        corner:hit.dataset.corner===undefined?null:Number(hit.dataset.corner)};
+      // Freeze the mapping and the pointer's original offset for this gesture.
+      this._gesture={id:e.pointerId,index,base,draft:base,inverse,toRobot,
+        anchor:toRobot(p), scale:Math.hypot(matrix.a,matrix.b||0)||1, fit:prepareZoneDrag(base,corner,this._toMap,this._size)};
     }
-    e.preventDefault();this._map.setPointerCapture(e.pointerId);this._draw();
-  }
-  _zoneDragAt(e,g){
-    const p=this._point(e);
-    if(!p)return g.draft;
-    const robot=this._toRobot(p);
-    return dragZone(g.base,{x:robot.x-g.anchor.x,y:robot.y-g.anchor.y},g.corner,this._toMap,this._size);
+    e.preventDefault();this._map.setPointerCapture(e.pointerId);this._render();
   }
   _pointerMove(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     if(g.pan){
       this._view={...g.base,x:g.base.x-(e.clientX-g.sx)/g.scale,y:g.base.y-(e.clientY-g.sy)/g.scale};
       this._boundView();this._setView();this._draw();
-    }else if(this._canEditZones()&&this._zones[g.index]===g.base){g.draft=this._zoneDragAt(e,g);this._draw();}
+    }else if(this._canEditZones()&&this._zones[g.index]===g.base){
+      const p=this._point(e,g.inverse);if(!p)return;
+      const robot=g.toRobot(p), next=g.fit({x:robot.x-g.anchor.x,y:robot.y-g.anchor.y},g.draft);
+      if(next.some((value,i)=>value!==g.draft[i])){g.draft=next;this._draw();}
+    }
   }
   _pointerUp(e){
     const g=this._gesture;if(!g||g.id!==e.pointerId)return;
     this._gesture=null;
     if(!g.pan&&this._canEditZones()&&this._zones[g.index]===g.base){
-      const zone=this._zoneDragAt(e,g);
+      // Release events can carry a different point. Commit the outline last drawn.
+      const zone=g.draft;
       if(zone.some((value,i)=>value!==g.base[i])){this._zones[g.index]=zone;this._preview='';this._say('');}
     }
     this._render();
   }
   _draw(){
-    this._overlay.replaceChildren();
-    if(!this._size||!this._toMap)return;
+    if(!this._size||!this._toMap){
+      this._overlay.replaceChildren();this._overlayKey=null;return;
+    }
     const editing=!this._panMode&&this._canEditZones();
     const selected=this._zones[this._selectedZone]?this._selectedZone:this._zones.length-1;
+    const key=`${this._zones.length}:${selected}:${editing}:${this._size.w}`;
+    if(this._overlayKey!==key){
+      // Keep shapes and hit targets mounted throughout a drag or state update.
+      this._overlayKey=key;
+      const shapes=[], labels=[], handles=[];
+      this._zoneViews=this._zones.map((_,i)=>{
+        const shape=svg('polygon'), label=svg('text'), controls=[];
+        shape.setAttribute('fill',i===selected?'#40b6ff66':'#40b6ff40');
+        shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width',i===selected?'2.5':'1.5');shape.setAttribute('vector-effect','non-scaling-stroke');
+        shape.dataset.zone=String(i);shapes.push(shape);
+        for(const [k,v] of Object.entries({class:'zone-label','text-anchor':'middle','dominant-baseline':'central',fill:'white',stroke:'#123','paint-order':'stroke fill','font-size':Math.max(9,this._size.w/40)}))label.setAttribute(k,v);
+        label.textContent=String(i+1);labels.push(label);
+        if(editing&&i===selected)for(let corner=0;corner<4;corner++){
+          const handle=svg('circle'), dot=svg('circle');
+          handle.dataset.zone=String(i);handle.dataset.corner=String(corner);
+          handle.setAttribute('class','zone-handle');handle.setAttribute('fill','transparent');
+          for(const [k,v] of Object.entries({fill:'#e5f8ff',stroke:'#126386','stroke-width':1.5,'pointer-events':'none','vector-effect':'non-scaling-stroke'}))dot.setAttribute(k,v);
+          controls.push({handle,dot});handles.push(handle,dot);
+        }
+        return {shape,label,controls};
+      });
+      this._overlay.replaceChildren();this._overlay.append(...shapes,...labels,...handles);
+    }
     const g=this._gesture;
-    const shapes=[], labels=[], handles=[];
+    const matrix=g&&!g.pan?null:this._map.getScreenCTM();
+    const scale=(g&&!g.pan&&g.scale)||Math.hypot(matrix?.a||0,matrix?.b||0)||1;
     for(const [i,z] of this._zones.entries()){
+      const {shape,label,controls}=this._zoneViews[i];
       const ps=corners(g&&!g.pan&&g.index===i&&editing&&g.base===z?g.draft:z).map(this._toMap);
-      const shape=svg('polygon'), label=svg('text');
-      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));shape.setAttribute('fill',i===selected?'#40b6ff66':'#40b6ff40');
-      shape.setAttribute('stroke','#51c7ff');shape.setAttribute('stroke-width',i===selected?'2.5':'1.5');shape.setAttribute('vector-effect','non-scaling-stroke');
-      shape.dataset.zone=String(i);shapes.push(shape);
-      label.setAttribute('class','zone-label');
+      shape.setAttribute('points',ps.map(p=>`${p.x},${p.y}`).join(' '));
       label.setAttribute('x',ps.reduce((n,p)=>n+p.x,0)/4);label.setAttribute('y',ps.reduce((n,p)=>n+p.y,0)/4);
-      label.setAttribute('text-anchor','middle');label.setAttribute('dominant-baseline','central');
-      label.setAttribute('fill','white');label.setAttribute('stroke','#123');label.setAttribute('paint-order','stroke fill');
-      label.setAttribute('font-size',Math.max(9,this._size.w/40));label.textContent=String(i+1);labels.push(label);
-      if(editing&&i===selected){
-        const scale=Math.abs(this._map.getScreenCTM()?.a||1);
+      if(controls.length){
         const spacing=Math.min(...ps.map((p,j)=>Math.hypot(p.x-ps[(j+1)%4].x,p.y-ps[(j+1)%4].y)));
         const radius=Math.min(13/scale,spacing/4);
-        for(const [corner,p] of ps.entries()){
-          const handle=svg('circle'), opposite=ps[(corner+2)%4];
-          handle.dataset.zone=String(i);handle.dataset.corner=String(corner);
+        for(const [corner,{handle,dot}] of controls.entries()){
+          const p=ps[corner], opposite=ps[(corner+2)%4];
           handle.dataset.diagonal=(opposite.x-p.x)*(opposite.y-p.y)>=0?'nwse':'nesw';
-          for(const [k,v] of Object.entries({class:'zone-handle',cx:p.x,cy:p.y,r:radius,fill:'transparent'}))handle.setAttribute(k,v);
-          const dot=svg('circle');
-          for(const [k,v] of Object.entries({cx:p.x,cy:p.y,r:Math.min(5.5/scale,radius),fill:'#e5f8ff',stroke:'#126386','stroke-width':1.5,'pointer-events':'none','vector-effect':'non-scaling-stroke'}))dot.setAttribute(k,v);
-          handles.push(handle,dot);
+          handle.setAttribute('cx',p.x);handle.setAttribute('cy',p.y);handle.setAttribute('r',radius);
+          dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);dot.setAttribute('r',Math.min(5.5/scale,radius));
         }
       }
     }
-    this._overlay.append(...shapes,...labels,...handles);
   }
   _guard(){
     if(!this._ready()) return 'Card and integration builds do not match.';

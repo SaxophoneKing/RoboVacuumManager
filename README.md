@@ -30,6 +30,11 @@ If the image does not expose valid calibration metadata, enter calibration in **
 
 This version only discovers images from the built-in Roborock integration on the selected device. It does not auto-bind a camera or a different integration's map. Do not reuse calibration for a different image, crop, map, or rotation. Map image changes in position or scale can require recalibration even if the pixel dimensions stay unchanged. All bindings and options are local to HA. Only static application JavaScript is served by this integration's asset route. Do not post device details, map screenshots, calibration, or diagnostics containing your map coordinates in public issues.
 
+## Changes in v0.1.2
+
+- Zone move and resize gestures keep their original map transform and save the last displayed rectangle on release. Resize handles keep the opposite corner in place and can slide along a map limit rather than stopping the whole diagonal gesture.
+- The package includes the Vacuum Manager icon for Home Assistant under `custom_components/vacuum_manager/brand/`.
+
 ## Preview, then an optional supervised test
 
 - **Preview only is on by default**. Press **+ Add Zone** to place a rectangle in the visible map. Drag the box to move it or drag a corner to resize it. A box can cross the image edge slightly, but must still overlap the image. Press Play; it must only show the requested footprint and command, without movement or settings changes. Verify the shape and coordinates against a known-good map source. Open **Build & zone diagnostics** to check that the card and backend show the same version and build prefix. The build ID is a source fingerprint, not the Git commit SHA.
@@ -49,6 +54,6 @@ node --test tests/card.test.mjs
 node --check custom_components/vacuum_manager/www/vacuum-manager-card.js
 ```
 
-Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.1.1` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
+Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.1.2` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
 
 This project is intended as a first test release; device and browser behavior must be validated on the target HA installation. Removed or renamed devices may require readding the Vacuum Manager entry if their upstream registry identity changes; normal entity ID renames keep the stored registry identity. No connection to the vacuum or GitHub is needed to build the bundle. Home Assistant Marketplace does need access to GitHub to install or check updates; the vacuum does not.

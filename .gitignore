@@ -10,5 +10,7 @@ release/
 *.zip
 *.bundle
 *.png
+!/custom_components/vacuum_manager/brand/icon.png
+!/custom_components/vacuum_manager/brand/icon@2x.png
 *.jpg
 *.jpeg

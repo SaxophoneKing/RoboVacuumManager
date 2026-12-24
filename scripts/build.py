@@ -13,11 +13,13 @@ SOURCES = [ROOT / "frontend/geometry.mjs", ROOT / "frontend/card.mjs"]
 def compile_assets():
     component_paths = [p for p in COMPONENT.rglob("*")
                        if p.is_file() and p.suffix in (".py", ".json") and p.name != "_release.py"]
-    inputs = sorted([*component_paths, *SOURCES])
+    brand_paths = (COMPONENT / "brand").glob("icon*.png")
+    inputs = sorted([*component_paths, *SOURCES, *brand_paths])
     digest = hashlib.sha256()
     for path in inputs:
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
-        digest.update(path.read_text(encoding="utf-8").encode() + b"\0")
+        content = path.read_bytes() if path.suffix == ".png" else path.read_text(encoding="utf-8").encode()
+        digest.update(content + b"\0")
     build_id = digest.hexdigest()[:20]
     version = json.loads((COMPONENT / "manifest.json").read_text(encoding="utf-8"))["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
