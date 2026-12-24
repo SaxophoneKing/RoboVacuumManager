@@ -1,13 +1,13 @@
 {
   "domain": "vacuum_manager",
   "name": "Vacuum Manager",
-  "version": "0.2.1",
+  "version": "0.2.2-rc.1",
   "after_dependencies": ["roborock"],
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
   "integration_type": "service",
   "iot_class": "calculated",
-  "requirements": [],
+  "requirements": ["shapely==2.1.2"],
   "single_config_entry": true
 }

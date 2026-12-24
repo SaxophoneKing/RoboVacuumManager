@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.2.1 / build 7a1de51a8dba2f717013
+// Vacuum Manager Room Editor 0.2.2-rc.1 / build 34412e1eb9a6cc4cc215
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,12 +128,14 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '7a1de51a8dba2f717013';
+const ROOM_BUILD = '34412e1eb9a6cc4cc215';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
 const tuple = p => `${p.x},${p.y}`;
 const option = (value,label) => new Option(label,value);
+const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
+const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
 class VacuumManagerRoomEditor extends HTMLElement {
@@ -158,6 +160,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
         .row[data-selected=true]{border-color:var(--primary-color)}
         .row button{display:flex;align-items:center;gap:8px} .swatch{width:1em;height:1em;border-radius:3px;display:inline-block}
         .row select,.inspector select{max-width:100%}
+        .row[data-kind=void]{border-inline-start:4px solid #f19d19}
+        .row[data-kind=overlap]{border-inline-start:4px solid #e4425f}
         #status[data-error=true]{color:var(--error-color)}
         .muted{color:var(--secondary-text-color)}
         dialog{max-width:min(440px,85vw);background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:12px;padding:20px}
@@ -170,11 +174,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <p class="muted">Define rooms on the existing map. This editor does not start cleaning or change the robot’s map.</p>
         <p id="status" role="status" aria-live="polite">Loading the configured map…</p>
         <div class="tools">
-          <button id="trace">Trace outline</button><button id="divide">Divide</button><button id="merge">Merge</button>
+          <button id="trace">Trace room</button><button id="divide">Divide</button><button id="merge">Merge</button>
           <button id="finish" hidden>Finish outline</button><button id="vertex" hidden>Undo point</button>
+          <button id="replace" hidden>Start replacement draft</button>
           <button id="cancel" hidden>Cancel tool</button><button id="undo">Undo edit</button><button id="reload">Reload saved layout</button>
         </div>
-        <svg id="map" aria-label="Map showing room shapes" viewBox="0 0 1 1"><image preserveAspectRatio="none"/><g id="regions"/><g id="sketch" pointer-events="none"/></svg>
+        <p id="coverage" role="status" class="muted"></p>
+        <svg id="map" aria-label="Map showing room shapes and coverage issues" viewBox="0 0 1 1">
+          <image preserveAspectRatio="none"/><g id="footprint" pointer-events="none"/><g id="regions"/><g id="issues"/><g id="sketch" pointer-events="none"/>
+        </svg>
         <section id="change" aria-labelledby="changetitle" hidden>
           <form id="changeform">
             <h2 id="changetitle"></h2><p id="changetext"></p>
@@ -197,103 +205,108 @@ class VacuumManagerRoomEditor extends HTMLElement {
           </form>
         </dialog>
       </main>`;
-    this.regions=[]; this.newRooms=[]; this.undo=[]; this.points=[];this._mounted=false;
-    this._bind(); this._render();
+    this.regions=[];this.issues=[];this.newRooms=[];this.undo=[];this.points=[];this._mounted=false;
+    this._bind();this._render();
   }
   q(id){return this.shadowRoot.getElementById(id);}
   connectedCallback(){this._mounted=true;this._maybeLoad();}
   disconnectedCallback(){
-    this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._started=false;
+    this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._data=null;this._size=null;
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
-  _maybeLoad(){if(this._mounted && this._hass && !this._started && !this._loading){this._started=true;void this._load();}}
+  _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._load();}}
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bind(){
-    this.q('trace').onclick=()=>this._startTrace();
-    this.q('divide').onclick=()=>this._start('divide');
-    this.q('merge').onclick=()=>this._start('merge');
-    this.q('finish').onclick=()=>this._finishTrace();
+    for(const id of ['trace','divide','merge'])this.q(id).onclick=()=>this._start(id);
+    this.q('replace').onclick=()=>{
+      if(this.stale&&window.confirm('Start a replacement draft? The published layout will remain until you publish again.')){
+        this._snapshot();this.stale=false;this.replaceLayout=true;this._setStatus('Replacement draft started. Assign voids or trace new rooms.');this._render();
+      }
+    };
+    this.q('finish').onclick=()=>void this._finishTrace();
     this.q('vertex').onclick=()=>{this.points.pop();this._render();};
     this.q('cancel').onclick=()=>this._cancel();
-    this.q('undo').onclick=()=>this._undo();
-    this.q('reload').onclick=()=>{if(!this._loading&&!this._saving&&(!this.dirty||window.confirm('Discard this draft and reload the saved layout?')))void this._load();};
+    this.q('undo').onclick=()=>{const prior=this.undo.pop();if(prior){Object.assign(this,prior);this._cancel();}};
+    this.q('reload').onclick=()=>{
+      if(!this._loading&&!this._busy&&(!this.dirty||window.confirm('Discard draft edits and reload the saved layout and map?')))void this._load();
+    };
     this.q('map').onclick=e=>this._mapClick(e);
     this.q('closeroom').onclick=()=>this.q('newroom').close();
+    this.q('newroom').onclose=()=>{this.areaIntent=null;this._render();};
+    this.q('newform').onsubmit=e=>{e.preventDefault();void this._addArea();};
     this.q('closechange').onclick=()=>{this.pending=null;this._render();};
-    this.q('newform').onsubmit=e=>{e.preventDefault();this._addArea();};
-    this.q('changeform').onsubmit=e=>{e.preventDefault();this._applyChange();};
-    this.q('preview').onclick=()=>{this.review=true;this._render();};
+    this.q('changeform').onsubmit=e=>{e.preventDefault();void this._applyChange();};
+    this.q('preview').onclick=()=>{if(this._publishable()){this.review=true;this._render();}};
     this.q('save').onclick=()=>void this._save();
   }
   async _load(){
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);return;}
-    this._loading=true;this._size=null;this._setStatus('Loading the configured map…');this._render();
+    this._loading=true;this._size=null;this._source=null;this._setStatus('Loading the configured robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
       const data=await this._hass.callWS({type:'vacuum_manager/room_layout/get'});
       if(data.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
-      const path=this._hass.states?.[data.map_entity]?.attributes?.entity_picture;
-      if(typeof path!=='string'||!path.startsWith('/api/image_proxy/'))throw new Error('No map image is available. Check the configured Roborock map.');
-      const src=new URL(path,window.location.origin);
-      if(src.origin!==window.location.origin)throw new Error('Only the local Home Assistant map is supported.');
-      const response=await fetch(src,{cache:'no-store',redirect:'error'});
-      if(!response.ok)throw new Error('Home Assistant could not serve the map image.');
-      const blob=await response.blob();
-      if(!['image/png','image/jpeg','image/webp'].includes(blob.type)||blob.size>20*1024*1024)throw new Error('The map must be a PNG, JPEG or WebP image under 20 MB.');
+      const source=data.source;
+      let blob;
+      if(source){
+        // Display the PNG from the very same admin-only map snapshot as the floor grid.
+        const raw=atob(source.image);
+        blob=new Blob([Uint8Array.from(raw,c=>c.charCodeAt(0))],{type:'image/png'});
+      }else{
+        this._setStatus(data.source_error||'Robot floor coverage is unavailable. Publish is blocked.',true);
+        if(gen!==this._generation)return;
+        this._data=data;this.regions=[];this.issues=[];this.points=[];this.newRooms=[];this.undo=[];
+        this.selected=null;this.pending=null;this.mode=null;this.review=false;this.dirty=false;
+        return;
+      }
       url=URL.createObjectURL(blob);
       const probe=new Image();probe.src=url;await probe.decode();
       if(gen!==this._generation)return;
       const size=[probe.naturalWidth,probe.naturalHeight];
-      if(!size.every(n=>n>0&&n<=20000))throw new Error('The map image dimensions are not supported.');
+      if(!matchesSize(source.size,size)||!size.every(n=>n>0&&n<=20000))throw new Error('The cached PNG and robot floor grid do not align.');
       if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
       this._imageUrl=url;url=null;this._size=size;
       const image=this.q('map').querySelector('image');
       image.setAttribute('width',size[0]);image.setAttribute('height',size[1]);image.setAttribute('href',this._imageUrl);
       this.q('map').setAttribute('viewBox',`0 0 ${size.join(' ')}`);
-      this._readLayout(data);
+      this._data={...data,source:undefined};
+      this._source={identity:source.identity,outline:source.outline,unresolved:source.unresolved,scan:source.scan,unknown:source.unknown};
+      this.regions=source.regions;this.issues=source.issues;this.canPublish=source.can_publish;this.stale=data.stale;
+      this.newRooms=[];this.undo=[];this.mode=null;this.points=[];this.pending=null;this.review=false;this.replaceLayout=false;
+      this.selected=this.issues[0]?.id||this.regions[0]?.id;
+      this.dirty=Boolean(data.layout&&!this.stale&&data.layout.footprint!==source.identity);
+      this._setStatus(this.stale?'The saved layout belongs to a different map or transform. It has not been changed.':
+        data.layout?.schema!==2&&data.layout?'Loaded your saved assignments into a draft. Check alignment and resolve the highlighted coverage issues.':
+        'Select a room or coverage issue on the map or in Area Assignments.');
     }catch(err){if(gen===this._generation)this._setStatus(err.message||'Unable to open the room editor.',true);}
     finally{if(url)URL.revokeObjectURL(url);if(gen===this._generation){this._loading=false;this._render();}}
   }
-  _readLayout(data){
-    this._data=data;
-    this.stale=Boolean(data.layout&&(data.layout.signature!==data.signature||!matchesSize(data.layout.size,this._size)));
-    this.regions=structuredClone(this.stale?[]:data.layout?.regions||[]);
-    this.newRooms=[];this.undo=[];this.mode=null;this.points=[];this.pending=null;
-    this.selected=this.regions[0]?.id;this.review=false;this.dirty=false;this.replaceLayout=false;
-    this._setStatus(this.stale?'The saved layout is for a different map or calibration. Trace a replacement outline to continue.':
-      this.regions.length?`Loaded layout revision ${data.layout.revision}. Select a space to divide, merge or assign it.`:
-        'Trace the outer boundary of the space you want to divide. No room outlines are imported in this preview.');
-  }
   _snapshot(){
-    this.undo.push(structuredClone({regions:this.regions,newRooms:this.newRooms,selected:this.selected,
-      dirty:this.dirty,stale:this.stale,replaceLayout:this.replaceLayout}));
+    this.undo.push({regions:this.regions,issues:this.issues,newRooms:this.newRooms,selected:this.selected,
+      dirty:this.dirty,stale:this.stale,replaceLayout:this.replaceLayout,canPublish:this.canPublish});
     if(this.undo.length>30)this.undo.shift();
     this.dirty=true;this.review=false;
   }
-  _undo(){const prior=this.undo.pop();if(!prior)return;Object.assign(this,prior);this._cancel();}
-  _cancel(){this.mode=null;this.points=[];this.pending=null;this.review=false;this._setStatus('Select a space or choose an editing tool.');this._render();}
+  _cancel(){this.mode=null;this.points=[];this.pending=null;this.review=false;this._render();}
   _chosen(){return this.regions.find(r=>r.id===this.selected);}
-  _startTrace(){
-    if(!this._size||(this.regions.length||this.stale)&&!window.confirm('Start a replacement layout? The saved layout stays until you publish.'))return;
-    this._start('trace');
-  }
+  _issue(){return this.issues.find(i=>i.id===this.selected);}
+  _editable(){return Boolean(this._source&&this._size&&!this._loading&&!this._busy&&!this.stale);}
+  _publishable(){return this._editable()&&this.dirty&&this.canPublish&&!this.mode&&!this.pending;}
   _start(mode){
-    if(!this._size||this._loading||this._saving||mode!=='trace'&&!this._chosen())return;
+    if(!this._editable()||mode!=='trace'&&!this._chosen())return;
+    if(mode==='trace'&&this.regions.length>=48){this._setStatus('This layout already has 48 regions.',true);return;}
     this.mode=mode;this.points=[];this.review=false;
-    this._setStatus({trace:'Click the corners of the starting space in order. Then choose Finish outline.',
-      divide:'Click near the selected boundary to start, add optional bends inside, then click near the boundary to finish.',
-      merge:'Click a neighboring space to merge with the highlighted one.'}[mode]);this._render();
+    this._setStatus({trace:'Click the corners of a new room in order, then Finish outline. Outside floor will be clipped.',
+      divide:'Start near the room boundary, add optional bends, then finish near the boundary.',
+      merge:'Click a neighboring room to merge into the selected room.'}[mode]);this._render();
   }
-  _finishTrace(){
+  async _finishTrace(){
     try{
-      const points=roomOutline(this.points);
-      this._snapshot(); const id=uid('region');
-      this.replaceLayout=Boolean(this._data.layout);this.stale=false;
-      this.regions=[{id,points,area_id:null}];this.newRooms=[];this.selected=id;
-      this._cancel();this._setStatus('Outline added to the draft. Use Divide to cut it into rooms.');
+      const points=roomOutline(this.points),id=uid('region');
+      await this._update([...this.regions,{id,points,area_id:null}],this.newRooms,{action:'analyze'},id);
     }catch(err){this._setStatus(err.message,true);}
   }
   _point(e){
@@ -302,59 +315,64 @@ class VacuumManagerRoomEditor extends HTMLElement {
     return p.x>=0&&p.y>=0&&p.x<=this._size[0]&&p.y<=this._size[1]?{x:p.x,y:p.y}:null;
   }
   _mapClick(e){
-    if(!this._size||this._saving||this._loading||this.pending||this.review)return;
+    if(!this._editable()||this.pending||this.review)return;
     const p=this._point(e);if(!p)return;
-    const hit=e.target.dataset?.region;
-    try{
-      if(this.mode==='trace'){
-        if(this.points.length>=160)throw new Error('The outline has reached the 160-point limit.');
-        this.points.push(p);
-      }else if(this.mode==='divide'){
-        if(this.regions.length>=48)throw new Error('This layout already has 48 regions.');
-        const region=this._chosen();
-        const near=snapRoomBoundary(region.points,p,Math.max(3,Math.min(20,Math.min(...this._size)*.035)));
-        if(!this.points.length){if(!near)throw new Error('Start closer to the selected boundary.');this.points=[near];}
-        else if(near){
-          const parts=divideRoom(region.points,[...this.points,near]);
-          this._offer({kind:'divide',region,parts});
-        }else if(this.points.length<40)this.points.push(p);
-        else throw new Error('Finish near the boundary or undo a bend.');
-      }else if(this.mode==='merge')this._merge(hit);
-      else if(hit)this.selected=hit;
-      this._render();
-    }catch(err){this._setStatus(err.message,true);}
+    const {region,issue}=e.target.dataset||{};
+    if(this.mode==='trace'){
+      if(this.points.length>=160){this._setStatus('The outline has reached the 160-point limit.',true);return;}
+      this.points.push(p);
+    }else if(this.mode==='divide'){
+      const room=this._chosen(),threshold=Math.max(3,Math.min(20,Math.min(...this._size)*.035));
+      let nearest=null,best=Infinity;
+      for(const rings of room.polygons)for(const ring of rings){
+        const hit=snapRoomBoundary(ring,p,threshold);
+        if(hit){const distance=Math.hypot(hit.x-p.x,hit.y-p.y);if(distance<best){nearest=hit;best=distance;}}
+      }
+      if(!this.points.length){
+        if(!nearest){this._setStatus('Start closer to the selected room boundary.',true);return;}
+        this.points=[nearest];
+      }else if(nearest){
+        void this._propose('divide',room,null,[...this.points,nearest].map(v=>[v.x,v.y]));return;
+      }else if(this.points.length<39)this.points.push(p);
+      else {this._setStatus('Finish near the boundary or undo a bend.',true);return;}
+    }else if(this.mode==='merge'){
+      if(region)void this._merge(region);return;
+    }else if(issue||region)this.selected=issue||region;
+    this._render();
   }
-  _merge(id){
-    const primary=this._chosen(),other=this.regions.find(r=>r.id===id);
-    if(!other||!primary||other===primary)return;
-    this._offer({kind:'merge',region:primary,other,parts:[mergeRooms(primary.points,other.points)]});
+  async _merge(id){
+    const current=this._chosen(),other=this.regions.find(r=>r.id===id);
+    if(current&&other&&current!==other)await this._propose('merge',current,other);
+  }
+  async _propose(kind,region,other,points){
+    await this._perform(async()=>{
+      const result=await this._call('draft',this.regions,this.newRooms,{action:kind,first:region.id,
+        ...(other&&{other:other.id}),...(points&&{points})});
+      return ()=>this._offer({kind,region,other,parts:result.parts});
+    });
   }
   _offer(change){
     this.pending=change;
     const divide=change.kind==='divide';
     this.q('changetitle').textContent=divide?'Review division':'Review merge';
-    this.q('changetext').textContent=divide?'Check the two highlighted pieces and choose where to keep any existing assignment.':'Check the combined outline. This does not remove or rename any Home Assistant Area.';
-    const choices=divide?[option('0','Keep the original Area on Piece 1'),option('1','Keep the original Area on Piece 2'),option('none','Leave both unassigned')]:
+    this.q('changetext').textContent=divide?'Choose which piece keeps the original Area. A piece without an Area will be a void.':'Choose which Area to keep. No existing Home Assistant Area will be deleted.';
+    const choices=divide?[option('0','Keep original Area on Piece 1'),option('1','Keep original Area on Piece 2'),option('none','Leave both unassigned')]:
       [option('first',`Keep ${this._areaName(change.region.area_id)}`),option('second',`Keep ${this._areaName(change.other.area_id)}`),option('none','Leave unassigned')];
     this.q('decision').replaceChildren(...choices);
     this.q('decisionlabel').hidden=divide?!change.region.area_id:change.region.area_id===change.other.area_id;
     this._render();this.q('change').querySelector('button').focus();
   }
-  _applyChange(){
+  async _applyChange(){
     const c=this.pending;if(!c)return;
     const assignment=this.q('decision').value;
-    this._snapshot();
-    const index=this.regions.indexOf(c.region);
+    const next=this.regions.filter(r=>r!==c.region&&r!==c.other);
+    let selected=c.region.id;
     if(c.kind==='divide'){
-      const keep=assignment==='none'?-1:Number(assignment), otherId=uid('region');
-      const pieces=c.parts.map((points,i)=>({id:i===(keep===1?0:1)?otherId:c.region.id,points,area_id:i===keep?c.region.area_id:null}));
-      this.regions.splice(index,1,...pieces);this.selected=otherId;
-    }else{
-      const area_id=assignment==='first'?c.region.area_id:assignment==='second'?c.other.area_id:null;
-      this.regions[index]={...c.region,points:c.parts[0],area_id};
-      this.regions=this.regions.filter(r=>r!==c.other);this.selected=c.region.id;
-    }
-    this._cancel();
+      const keep=assignment==='none'?-1:Number(assignment),newId=uid('region');
+      next.push(...c.parts.map((polygons,i)=>({id:i===(keep===1?0:1)?newId:c.region.id,polygons,area_id:i===keep?c.region.area_id:null})));
+      selected=newId;
+    }else next.push({id:c.region.id,polygons:c.parts[0],area_id:assignment==='first'?c.region.area_id:assignment==='second'?c.other.area_id:null});
+    await this._update(next,this.newRooms,{action:'analyze'},selected);
   }
   _areaChoices(){
     const floors=new Map((this._data?.floors||[]).map(f=>[f.id,f.name]));
@@ -363,101 +381,164 @@ class VacuumManagerRoomEditor extends HTMLElement {
       .sort((a,b)=>a.label.localeCompare(b.label));
   }
   _areaName(id){return !id?'Unassigned':this._areaChoices().find(a=>a.id===id)?.label||'Missing Area';}
-  _picker(region,label){
-    const items=this._areaChoices();
-    const select=document.createElement('select');select.setAttribute('aria-label',label);
-    select.append(option('','Unassigned'),...items.map(a=>option(a.id,a.label)),option(':new','+ New Room'));
-    if(region.area_id&&!items.some(a=>a.id===region.area_id))select.prepend(option(region.area_id,'Missing Area · reassign'));
-    select.value=region.area_id||'';select.disabled=Boolean(this.mode||this.review||this._saving||this._loading);
+  _roomName(r){return `Room ${this.regions.indexOf(r)+1} · ${this._areaName(r.area_id)}`;}
+  _issueName(issue){
+    const i=issue.number;
+    return `${issue.kind==='overlap'?'Overlap':'Void'} ${i}`;
+  }
+  _picker(item,isIssue){
+    const choices=this._areaChoices(),select=document.createElement('select');
+    select.setAttribute('aria-label',`Assign ${isIssue?this._issueName(item):this._roomName(item)}`);
+    if(isIssue){
+      const separator=option(':divider','──────── Unused Home Assistant Areas ────────');separator.disabled=true;
+      const suggested=item.rooms.map(id=>this.regions.find(r=>r.id===id)).filter(Boolean);
+      select.append(option('','Choose a destination…'),...suggested.map(r=>option(`r:${r.id}`,this._areaName(r.area_id))),
+        separator,...choices.filter(a=>item.areas.includes(a.id)).map(a=>option(`a:${a.id}`,a.label)));
+    }else{
+      select.append(option('','Unassigned'),...choices.map(a=>option(`a:${a.id}`,a.label)));
+      select.value=item.area_id?`a:${item.area_id}`:'';
+    }
+    select.append(option(':new','+ Create New Room'));
+    select.disabled=!this._editable()||Boolean(this.mode||this.review||this.pending);
     select.onchange=()=>{
-      this.selected=region.id;
-      if(select.value===':new'){
-        this.q('name').value='';
+      const value=select.value;this.selected=item.id;
+      if(value===':new'){
+        this.areaIntent={id:item.id,isIssue};this.q('name').value='';
         this.q('floor').replaceChildren(option('','No floor'),...(this._data.floors||[]).map(f=>option(f.id,f.name)));
         this._render();this.q('newroom').showModal();this.q('name').focus();return;
       }
-      this._snapshot();region.area_id=select.value||null;this._render();
+      if(isIssue&&value)void this._resolve(item.id,value,this.newRooms);
+      else if(!isIssue)void this._assign(item.id,value.slice(2)||null,this.newRooms);
     };
     return select;
   }
-  _addArea(){
-    const region=this._chosen(),name=this.q('name').value.trim(),floor=this.q('floor').value||null;
-    if(!region||!name)return;
-    if([...this._data.areas,...this.newRooms].some(a=>a.name.toLowerCase()===name.toLowerCase())){
-      this._setStatus('An Area with that name already exists. Choose it from the dropdown.',true);this.q('newroom').close();return;
+  async _assign(id,area_id,plans){
+    await this._update(this.regions.map(r=>r.id===id?{...r,area_id}:r),plans,{action:'analyze'},id);
+  }
+  async _resolve(id,value,plans){
+    const isRoom=value.startsWith('r:'),target=value.slice(2),newId=uid('region');
+    await this._update(this.regions,plans,{action:'resolve',issue:id,
+      ...(isRoom?{target_region:target}:{target_area:target,new_id:newId})},isRoom?target:newId);
+  }
+  async _addArea(){
+    const intent=this.areaIntent,name=this.q('name').value.trim(),floor_id=this.q('floor').value||null;
+    if(!intent||!name)return;
+    if([...this._data.areas,...this.newRooms].some(a=>a.name.toLocaleLowerCase()===name.toLocaleLowerCase())){
+      this.q('name').setCustomValidity('An Area with that name already exists.');
+      this.q('name').reportValidity();this.q('name').setCustomValidity('');return;
     }
-    this._snapshot();const id=uid('new');
-    this.newRooms.push({id,name,floor_id:floor});region.area_id=id;
-    this.q('newroom').close();this._render();
+    const id=uid('new'),plans=[...this.newRooms,{id,name,floor_id}];this.q('newroom').close();
+    if(intent.isIssue)await this._resolve(intent.id,`a:${id}`,plans);else await this._assign(intent.id,id,plans);
+  }
+  _call(command,regions,new_rooms,extra={}){
+    return this._hass.callWS({type:`vacuum_manager/room_layout/${command}`,signature:this._data.signature,
+      footprint:this._source.identity,revision:this._data.layout?.revision||0,regions,new_rooms,replace_layout:this.replaceLayout,...extra});
+  }
+  async _perform(task){
+    if(!this._editable())return;
+    const gen=this._generation;this._busy=true;this._render();
+    try{const commit=await task();if(gen===this._generation)commit();}
+    catch(err){if(gen===this._generation)this._setStatus(err.message||'The room edit could not be verified.',true);}
+    finally{if(gen===this._generation){this._busy=false;this._render();}}
+  }
+  async _update(regions,plans,args,selected){
+    await this._perform(async()=>{
+      const result=await this._call('draft',regions,plans,args);
+      return ()=>{
+        this._snapshot();this.regions=result.regions;this.issues=result.issues;this.canPublish=result.can_publish;
+        this.newRooms=plans.filter(p=>this.regions.some(r=>r.area_id===p.id));
+        this.selected=this.regions.some(r=>r.id===selected)?selected:this.issues[0]?.id;
+        this._cancel();this._setStatus('Draft updated. No Home Assistant Areas or robot settings were changed.');
+      };
+    });
   }
   async _save(){
-    if(!this.dirty||!this.review||this.mode||this._saving||!this._size||this.stale)return;
-    const gen=this._generation;this._saving=true;this._render();
-    try{
-      const data=await this._hass.callWS({type:'vacuum_manager/room_layout/save',signature:this._data.signature,
-        revision:this._data.layout?.revision||0,size:this._size,regions:this.regions,
-        new_rooms:this.newRooms.filter(room=>this.regions.some(r=>r.area_id===room.id)),replace_layout:this.replaceLayout});
-      if(gen!==this._generation)return;
-      this._readLayout(data);this._setStatus(`Layout revision ${data.layout.revision} published. No commands were sent to the vacuum.`);
-    }catch(err){if(gen===this._generation)this._setStatus(err.message||'The layout could not be saved.',true);}
-    finally{this._saving=false;if(gen===this._generation)this._render();}
+    if(!this._publishable()||!this.review)return;
+    await this._perform(async()=>{
+      const data=await this._call('save',this.regions,this.newRooms);
+      return ()=>{
+        this._data={...this._data,...data};this.regions=data.layout.regions;this.newRooms=[];
+        this.issues=[];this.canPublish=true;this.dirty=false;this.replaceLayout=false;this.undo=[];this._cancel();
+        this._setStatus(`Layout revision ${data.layout.revision} published. No commands were sent to the vacuum.`);
+      };
+    });
+  }
+  _path(polygons,color,opacity,selected){
+    const el=svg('path');el.setAttribute('d',pathOf(polygons));el.setAttribute('fill-rule','evenodd');
+    el.setAttribute('fill',color);el.setAttribute('fill-opacity',opacity);el.setAttribute('stroke',selected?'#fff':color);
+    el.setAttribute('stroke-width',selected?'3':'2');el.setAttribute('vector-effect','non-scaling-stroke');return el;
+  }
+  _label(polygons,label,layer,ratio){
+    const ring=polygons[0]?.[0];if(!ring?.length)return;
+    const span=Math.min(...this._size),center=ring.length<1600?roomLabelPoint(ring):ring[0],text=svg('text');
+    for(const [k,v] of Object.entries({x:center.x,y:center.y,'font-size':span*ratio,fill:'white',stroke:'#202020',
+      'stroke-width':span*.005,'paint-order':'stroke','text-anchor':'middle','pointer-events':'none'}))text.setAttribute(k,v);
+    text.textContent=label;layer.append(text);
   }
   _draw(){
-    const layer=this.q('regions'),sketch=this.q('sketch');layer.replaceChildren();sketch.replaceChildren();
-    if(!this._size)return;
-    const span=Math.min(...this._size),visible=this.pending?.parts||null;
-    const regions=visible?visible.map((points,i)=>({points,id:`piece${i}`})):this.regions;
+    const floor=this.q('footprint'),rooms=this.q('regions'),issues=this.q('issues'),sketch=this.q('sketch');
+    for(const layer of [floor,rooms,issues,sketch])layer.replaceChildren();
+    if(!this._size||!this._source)return;
+    const rim=this._path(this._source.outline,'#42bdab',0,false);
+    rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
+    const parts=this.pending?.parts;
+    const regions=parts?parts.map((polygons,i)=>({polygons,id:`piece${i}`})):this.regions;
     for(const [i,r] of regions.entries()){
-      const poly=svg('polygon');poly.setAttribute('points',r.points.map(tuple).join(' '));
-      poly.dataset.region=r.id;
-      poly.setAttribute('fill',COLORS[i%COLORS.length]);poly.setAttribute('fill-opacity',r.id===this.selected||visible?'.54':'.32');
-      poly.setAttribute('stroke',r.id===this.selected?'#ffffff':COLORS[i%COLORS.length]);
-      poly.setAttribute('stroke-width',r.id===this.selected?'3':'2');poly.setAttribute('vector-effect','non-scaling-stroke');
-      layer.append(poly);
-      {
-        const text=svg('text'), center=roomLabelPoint(r.points);
-        text.setAttribute('x',center.x);text.setAttribute('y',center.y);text.setAttribute('font-size',span*.045);text.setAttribute('fill','white');
-        text.setAttribute('stroke','#202020');text.setAttribute('stroke-width',span*.006);text.setAttribute('paint-order','stroke');text.setAttribute('text-anchor','middle');text.setAttribute('pointer-events','none');
-        text.textContent=visible?(visible.length===1?'Merged space':`Piece ${i+1}`):String(i+1);layer.append(text);}
+      const el=this._path(r.polygons,COLORS[i%COLORS.length],parts||r.id===this.selected?'.52':'.30',r.id===this.selected);
+      el.dataset.region=r.id;rooms.append(el);
+      this._label(r.polygons,parts?`Piece ${i+1}`:String(i+1),rooms,.04);
     }
-    if(this.points.length&&!visible){
+    if(!this.mode&&!this.review)for(const issue of this.issues){
+      const selected=this.selected===issue.id;
+      const el=this._path(issue.polygons,ISSUE_COLORS[issue.kind],selected?'.63':'.38',selected);
+      el.dataset.issue=issue.id;issues.append(el);this._label(issue.polygons,this._issueName(issue),issues,.028);
+    }
+    if(this.points.length&&!parts){
       const line=svg('polyline');line.setAttribute('points',this.points.map(tuple).join(' '));line.setAttribute('fill','none');
       line.setAttribute('stroke','#fff');line.setAttribute('stroke-width','3');line.setAttribute('vector-effect','non-scaling-stroke');
       line.setAttribute('stroke-dasharray','5 3');sketch.append(line);
-      for(const p of this.points){const dot=svg('circle');dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);
-        dot.setAttribute('r',span*.008);dot.setAttribute('fill','#fff');dot.setAttribute('stroke','#334155');sketch.append(dot);}
     }
   }
+  _row(item,isIssue){
+    const row=document.createElement('div'),button=document.createElement('button'),swatch=document.createElement('span');
+    row.className='row';row.dataset.selected=String(this.selected===item.id);if(isIssue)row.dataset.kind=item.kind;
+    button.type='button';button.setAttribute('aria-pressed',row.dataset.selected);swatch.className='swatch';
+    swatch.style.background=isIssue?ISSUE_COLORS[item.kind]:COLORS[this.regions.indexOf(item)%COLORS.length];
+    swatch.setAttribute('aria-hidden','true');
+    button.append(swatch,isIssue?this._issueName(item):this._roomName(item));
+    button.disabled=!this._editable()||Boolean(this.review||this.pending||this.mode&&(isIssue||this.mode!=='merge'));
+    button.onclick=()=>{if(this.mode==='merge')void this._merge(item.id);else{this.selected=item.id;this._render();this.q('inspector').querySelector('select')?.focus();}};
+    row.append(button,this._picker(item,isIssue));return row;
+  }
   _render(){
-    const blocked=!this._size||this._loading||this._saving,editBlocked=blocked||Boolean(this.mode||this.review);
-    const chosen=this._chosen();
+    const blocked=!this._editable(),editBlocked=blocked||Boolean(this.mode||this.review||this.pending);
+    const chosen=this._chosen(),issue=this._issue();
     this.q('change').hidden=!this.pending;
+    for(const el of this.q('changeform').querySelectorAll('button, select'))el.disabled=this._busy;
     this.q('map').toggleAttribute('hidden',!this._size);this.q('map').dataset.drawing=String(this.mode==='trace'||this.mode==='divide');
     for(const id of ['trace','divide','merge']){
       this.q(id).disabled=editBlocked||(id!=='trace'&&(!chosen||id==='merge'&&this.regions.length<2));
       this.q(id).setAttribute('aria-pressed',String(this.mode===id));
     }
-    this.q('finish').hidden=this.mode!=='trace';this.q('finish').disabled=this.points.length<3;
-    this.q('vertex').hidden=!['trace','divide'].includes(this.mode);this.q('vertex').disabled=!this.points.length||Boolean(this.pending);
-    this.q('cancel').hidden=!this.mode&&!this.review;this.q('undo').disabled=blocked||!this.undo.length;
-    this.q('reload').disabled=this._loading||this._saving;
-    this.q('preview').disabled=editBlocked||!this.dirty||this.stale;this.q('preview').hidden=Boolean(this.review);
-    this.q('save').hidden=!this.review;this.q('save').disabled=blocked;
+    this.q('finish').hidden=this.mode!=='trace';this.q('finish').disabled=blocked||this.points.length<3;
+    this.q('vertex').hidden=!['trace','divide'].includes(this.mode);this.q('vertex').disabled=blocked||!this.points.length||Boolean(this.pending);
+    this.q('replace').hidden=!this.stale||!this._source;this.q('replace').disabled=this._busy||this._loading;
+    this.q('cancel').hidden=!this.mode&&!this.review;this.q('cancel').disabled=this._busy;
+    this.q('undo').disabled=blocked||!this.undo.length;
+    this.q('reload').disabled=this._loading||this._busy;
+    this.q('preview').disabled=!this._publishable();this.q('preview').hidden=Boolean(this.review);
+    this.q('save').hidden=!this.review;this.q('save').disabled=!this._publishable();
     const inspector=this.q('inspector'),list=this.q('list'),review=this.q('review');
-    inspector.hidden=!chosen;inspector.replaceChildren();list.replaceChildren();
-    if(chosen)inspector.append('Selected on map: ',this._picker(chosen,'Home Assistant Area for the selected map region'));
-    for(const [i,r] of this.regions.entries()){
-      const row=document.createElement('div');row.className='row';row.dataset.selected=String(chosen===r);
-      const button=document.createElement('button'),swatch=document.createElement('span');button.type='button';
-      swatch.className='swatch';swatch.style.background=COLORS[i%COLORS.length];swatch.setAttribute('aria-hidden','true');
-      button.append(swatch,`Region ${i+1}`);button.setAttribute('aria-pressed',String(chosen===r));button.disabled=blocked||Boolean(this.pending||this.review||this.mode&&this.mode!=='merge');
-      button.onclick=()=>{try{if(this.mode==='merge')this._merge(r.id);else{this.selected=r.id;this._render();}}catch(err){this._setStatus(err.message,true);}};
-      row.append(button,this._picker(r,`Area for region ${i+1}`));list.append(row);
-    }
-    if(!this.regions.length)list.textContent='No regions yet.';
+    inspector.hidden=!chosen&&!issue;inspector.replaceChildren();list.replaceChildren();
+    if(chosen||issue)inspector.append(`Selected on map: ${issue?this._issueName(issue):this._roomName(chosen)} `,this._picker(issue||chosen,Boolean(issue)));
+    for(const item of this.issues)list.append(this._row(item,true));
+    for(const item of this.regions)list.append(this._row(item,false));
+    if(!list.childElementCount)list.textContent='No room coverage to display.';
+    const overlap=this.issues.filter(i=>i.kind==='overlap').length,voids=this.issues.length-overlap;
+    this.q('coverage').textContent=!this._source?'Publish requires a verified robot floor grid.':
+      `${overlap} overlap(s), ${voids} void(s). ${this._source.unresolved?`Publish blocked: ${this._source.scan} scan cell(s), ${this._source.unknown} unknown cell(s).`:this.canPublish?'All traversable floor is assigned exactly once.':'Resolve all coverage issues before publishing.'}`;
     review.hidden=!this.review;
-    const count=this.newRooms.filter(n=>this.regions.some(r=>r.area_id===n.id)).length;
-    review.textContent=`Review ${this.regions.length} region(s), including ${this.regions.filter(r=>!r.area_id).length} unassigned. Publishing will create ${count} new HA Area(s). No cleanup footprint or robot action is generated.${this.replaceLayout?' This replaces the saved layout.':''}`;
+    review.textContent=`Review ${this.regions.length} room(s). Publishing will create ${this.newRooms.length} new Home Assistant Area(s), if any. Nothing is written to the robot.${this.replaceLayout?' This replaces the saved layout.':''}`;
     this._draw();
   }
 }

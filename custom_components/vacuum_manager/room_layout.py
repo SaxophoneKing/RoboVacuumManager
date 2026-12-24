@@ -6,33 +6,78 @@ import re
 MAX_REGIONS = 48
 MAX_POINTS = 160
 _ID = re.compile(r"[a-zA-Z0-9_-]{1,100}\Z")
-_EPS = 1e-6
 
 
 def _identifier(value):
     return isinstance(value, str) and bool(_ID.fullmatch(value))
 
 
-def _cross(a, b, c):
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+def _ring(points, size, limit):
+    if not isinstance(points, list) or not 3 <= len(points) <= limit:
+        raise ValueError("A room outline has an invalid vertex count.")
+    out = []
+    for point in points:
+        if not isinstance(point, dict):
+            raise ValueError("Invalid outline point.")
+        x, y = point.get("x"), point.get("y")
+        if any(type(v) not in (int, float) or not 0 <= v <= cap or not math.isfinite(v)
+               for v, cap in zip((x, y), size)):
+            raise ValueError("An outline point is outside the map image.")
+        if out and (x, y) == out[-1]:
+            raise ValueError("A room outline contains duplicate consecutive points.")
+        out.append((x, y))
+    if out[0] == out[-1]:
+        raise ValueError("Do not repeat a room outline's closing point.")
+    return out
 
 
-def _on_edge(p, a, b):
-    return abs(_cross(a, b, p)) < _EPS and all(
-        min(a[i], b[i]) - _EPS <= p[i] <= max(a[i], b[i]) + _EPS for i in (0, 1))
+MAX_VERTICES = 75_000
 
 
-def _intersects(a, b, c, d):
-    s, t, u, v = _cross(a, b, c), _cross(a, b, d), _cross(c, d, a), _cross(c, d, b)
-    return ((min(s, t) < -_EPS < _EPS < max(s, t) and min(u, v) < -_EPS < _EPS < max(u, v))
-            or _on_edge(a, c, d) or _on_edge(b, c, d) or _on_edge(c, a, b) or _on_edge(d, a, b))
+def shape_of(region, size, *, polygon_class=None, multi_class=None):
+    if polygon_class is None:
+        from shapely.geometry import MultiPolygon, Polygon
+        polygon_class, multi_class = Polygon, MultiPolygon
+    if ("points" in region) == ("polygons" in region):
+        raise ValueError("Send either a drawn outline or the room's polygon geometry.")
+    if "points" in region:
+        points = _ring(region["points"], size, MAX_POINTS)
+        shape = polygon_class(points)
+        if shape.area < 4:
+            raise ValueError("An outline is too small or invalid.")
+        normalized = {"points": [{"x": x, "y": y} for x, y in points]}
+    else:
+        polygons = region["polygons"]
+        if not isinstance(polygons, list) or not 1 <= len(polygons) <= 4000:
+            raise ValueError("A room has an unsupported number of pieces.")
+        parts, total = [], 0
+        for rings in polygons:
+            if not isinstance(rings, list) or not 1 <= len(rings) <= 4000:
+                raise ValueError("A room has an unsupported number of rings.")
+            cleaned = []
+            for ring in rings:
+                points = _ring(ring, size, MAX_VERTICES - total)
+                total += len(points)
+                cleaned.append(points)
+            parts.append(polygon_class(cleaned[0], cleaned[1:]))
+        shape = parts[0] if len(parts) == 1 else multi_class(parts)
+        normalized = {"polygons": polygons}
+    if shape.is_empty or not shape.is_valid or shape.area <= 0:
+        raise ValueError("A room outline crosses or touches itself incorrectly.")
+    return shape, normalized
 
 
-def validate_layout(size, regions, new_rooms, areas, floors):
+def shape_rings(shape):
+    return [[[{"x": x, "y": y} for x, y in list(ring.coords)[:-1]]
+             for ring in (p.exterior, *p.interiors)]
+            for p in (shape.geoms if shape.geom_type == "MultiPolygon" else (shape,))]
+
+
+def validate_layout(size, regions, new_rooms, areas, floors, *, allow_empty=False, allow_missing=False, keep_unused_plans=False):
     """Return normalized geometry and a prevalidated plan for new Areas."""
     if not isinstance(size, list) or len(size) != 2 or any(type(v) is not int or not 1 <= v <= 20000 for v in size):
         raise ValueError("Map dimensions are invalid.")
-    if not isinstance(regions, list) or not 1 <= len(regions) <= MAX_REGIONS:
+    if not isinstance(regions, list) or not (0 if allow_empty else 1) <= len(regions) <= MAX_REGIONS:
         raise ValueError("Save between 1 and 48 regions.")
     if not isinstance(new_rooms, list) or len(new_rooms) > MAX_REGIONS:
         raise ValueError("Too many new rooms.")
@@ -57,32 +102,12 @@ def validate_layout(size, regions, new_rooms, areas, floors):
         ids.add(region["id"])
         area = region.get("area_id")
         if area is not None:
-            if not _identifier(area) or (area not in areas and area not in plans):
+            if not _identifier(area) or (not allow_missing and area not in areas and area not in plans):
                 raise ValueError("An Area assignment no longer exists. Reassign it or choose Unassigned.")
             used.add(area)
-        points = region.get("points")
-        if not isinstance(points, list) or not 3 <= len(points) <= MAX_POINTS:
-            raise ValueError("Outlines must have 3–160 vertices.")
-        p = []
-        for point in points:
-            if not isinstance(point, dict):
-                raise ValueError("Invalid outline point.")
-            coords = (point.get("x"), point.get("y"))
-            if any(type(v) not in (int, float) or not 0 <= v <= limit or not math.isfinite(v)
-                   for v, limit in zip(coords, size)):
-                raise ValueError("An outline point is outside the map image.")
-            p.append(coords)
-        edges = list(zip(p, p[1:] + p[:1]))
-        double_area = sum(a[0] * b[1] - a[1] * b[0] for a, b in edges)
-        if double_area < 8 or any(math.dist(a, b) < _EPS for a, b in edges):
-            raise ValueError("An outline is too small or invalid.")
-        for i, (a, b) in enumerate(edges):
-            c = edges[(i + 1) % len(edges)][1]
-            if abs(_cross(a, b, c)) < _EPS and sum((a[k] - b[k]) * (c[k] - b[k]) for k in (0, 1)) > 0:
-                raise ValueError("An outline doubles back.")
-            for j in range(i + 2, len(edges)):
-                if (i or j != len(edges) - 1) and _intersects(a, b, *edges[j]):
-                    raise ValueError("An outline crosses or touches itself.")
-        out.append({"id": region["id"], "area_id": area,
-                    "points": [{"x": x, "y": y} for x, y in p]})
-    return out, {key: value for key, value in plans.items() if key in used}
+        _, geometry = shape_of(region, size)
+        out.append({"id": region["id"], "area_id": area, **geometry})
+    if sum(len(ring) for r in out for polygon in r.get("polygons", [[r.get("points", [])]])
+           for ring in polygon) > MAX_VERTICES:
+        raise ValueError("This room draft is too complex to verify.")
+    return out, {key: value for key, value in plans.items() if keep_unused_plans or key in used}

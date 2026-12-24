@@ -25,7 +25,7 @@ def compile_assets():
         digest.update(content + b"\0")
     build_id = digest.hexdigest()[:20]
     version = json.loads((COMPONENT / "manifest.json").read_text(encoding="utf-8"))["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-rc\.[1-9][0-9]*)?", version):
         raise ValueError("Expected MAJOR.MINOR.PATCH in manifest")
     geometry, card = (file.read_text(encoding="utf-8") for file in SOURCES)
     geometry = re.sub(r"^export ", "", geometry, flags=re.M)
