@@ -23,7 +23,7 @@ function editor(){
   const e=Object.create(element.prototype);
   Object.assign(e,{
     _size:[12,10],_source:{identity:'token',outline:[]},dirty:true,newRooms:[],
-    regions:[{id:'some',area_id:'kitchen'},{id:'unrelated',area_id:'living'}],
+    regions:[{id:'some',area_id:'kitchen',polygons:outline},{id:'unrelated',area_id:'living',polygons:outline}],
     issues:[{id:'issue',kind:'overlap',number:1,rooms:['some'],areas:['unused'],polygons:[[[{x:0,y:0},{x:6,y:0},{x:0,y:6}]]]}],
     testBuild:assets.match(/^\/\/ .+ build (\w+)/)[1],
     _data:{areas:[{id:'kitchen',name:'Kitchen'},{id:'unused',name:'Available'},{id:'living',name:'Living'}]},
@@ -35,7 +35,7 @@ test('overlap picker orders involved rooms, divider, unused Areas, then Create N
   const e=editor(),select=e._picker(e.issues[0],true);
   assert.deepEqual(select.children.map(option=>option.value),['','r:some',':divider','a:unused',':new']);
   assert.equal(select.children[2].disabled,true);
-  assert.ok(!select.children.some(option=>option.label==='Living'));
+  assert.ok(!select.children.some(option=>option.label.includes('Living')));
 });
 
 test('map issue path has the exact same ID and label as its assignment row',()=>{
@@ -113,4 +113,37 @@ test('refresh refuses to carry an unsaved draft over a frame change',async()=>{
   assert.equal(e.dirty,true);
   assert.equal(e._publishable(),false);
   assert.match(e.testStatus.message,/draft retained/i);
+});
+
+
+test('all overlap claimants are distinct options even when unnamed or sharing an Area',()=>{
+  const e=editor();
+  e.regions.splice(1,0,{id:'dormant',area_id:'living',polygons:[],intent:outline},
+    {id:'unnamed',area_id:null,polygons:outline},{id:'also-kitchen',area_id:'kitchen',polygons:outline});
+  const involved=e.issues[0];involved.rooms=['some','unnamed','also-kitchen'];
+  const picker=e._picker(involved,true);
+  assert.deepEqual(picker.children.map(({value})=>value),['','r:some','r:unnamed','r:also-kitchen',':divider','a:unused',':new']);
+  assert.deepEqual(picker.children.slice(1,4).map(({label})=>label),
+    ['Room 1 · Kitchen','Room 2 · Unassigned (Area needed to publish)','Room 3 · Kitchen']);
+  let resolved;
+  e._resolve=(id,to)=>{resolved=[id,to];};
+  picker.value='r:unnamed';picker.onchange();
+  assert.deepEqual(resolved,['issue','r:unnamed']);
+  assert.equal(e._roomName(e.regions.at(-1)),'Room 4 · Living');
+  e.selected='dormant';assert.equal(e._chosen(),undefined);
+});
+
+test('a void still offers the nearby rooms in server order with Area names',()=>{
+  const e=editor(),item={...e.issues[0],kind:'void',rooms:['unrelated','some']};
+  const picker=e._picker(item,true);
+  assert.deepEqual(picker.children.slice(1,3).map(({label})=>label),['Living','Kitchen']);
+});
+
+test('map room numbers skip dormant saved outlines',()=>{
+  const e=editor();e.points=[];
+  e.regions.splice(1,0,{id:'dormant',area_id:'living',polygons:[],intent:outline});
+  const groups=new Map(['footprint','regions','issues','sketch'].map(id=>[id,new FakeElement('g')]));
+  e.q=id=>groups.get(id);e._draw();
+  assert.deepEqual(groups.get('regions').children.filter(n=>n.tag==='text').map(n=>n.textContent),['1','2']);
+  assert.equal(groups.get('issues').children[0].attributes['pointer-events'],'fill');
 });

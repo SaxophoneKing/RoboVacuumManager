@@ -1,11 +1,16 @@
 """Geometry and validation for the Room Editor's admin-only commands."""
+from dataclasses import replace
 import math
 
 from shapely import intersection, union_all
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point
 from shapely.ops import split
 
-from .room_coverage import Region, _join, _polygons, analyze, edit_issue, require_complete, resolution_options
+from .room_coverage import (
+    Region, _current_issue, _join, _polygons, analyze, edit_issue, require_complete, resolution_options,
+    verify_transfer,
+)
 from .room_layout import MAX_REGIONS, MAX_VERTICES, _identifier, shape_of, shape_rings, validate_layout
 
 
@@ -25,9 +30,14 @@ def request_regions(size, raw, plans, areas, floors, *, allow_missing=False, kee
     return result, valid_plans
 
 
-def describe(footprint, regions, areas, plans):
+def describe(footprint, regions, areas, plans, *, retain_empty=(), result=None):
     regions = tuple(regions)
-    result = analyze(footprint.shape, regions)
+    if result is None:
+        result = analyze(footprint.shape, regions)
+    effective = {r.id: r.shape for r in result.regions}
+    regions = tuple(r for r in regions if r.id in effective or r.id in retain_empty and r.area_id in areas)
+    # Empty draft remnants don't reserve an Area; dormant published outlines do.
+    result = replace(result, used_area_ids=frozenset(r.area_id for r in regions if r.area_id))
     out = []
     pieces = intent_vertices = 0
     near = max(3, min(24, min(footprint.size) * .025))
@@ -40,7 +50,6 @@ def describe(footprint, regions, areas, plans):
         pieces += _vertices(polygons)
         out.append({"id": i.id, "kind": i.kind, "number": counts[i.kind], "polygons": polygons,
                     "rooms": list(choices.suggested_regions), "areas": list(choices.unused_area_ids)})
-    effective = {r.id: r.shape for r in result.regions}
     normalized = []
     for region in sorted(regions, key=lambda r: r.id):
         intent = shape_rings(region.shape)
@@ -50,19 +59,26 @@ def describe(footprint, regions, areas, plans):
         normalized.append({"id": region.id, "area_id": region.area_id, "polygons": clipped, "intent": intent})
     if max(pieces, intent_vertices) > MAX_VERTICES:
         raise ValueError("This map has too many outline vertices to review.")
-    active_areas = {r.area_id for r in result.regions}
-    empty_plan = any(r.area_id in plans and r.area_id not in active_areas for r in regions)
-    return {"regions": normalized, "issues": out, "empty_plan": empty_plan,
-            "can_publish": bool(result.regions and result.can_publish and not footprint.unresolved and not empty_plan)}
+    return {"regions": normalized, "issues": out,
+            "can_publish": bool(result.regions and result.can_publish and not footprint.unresolved)}
 
 
-def resolve(footprint, regions, plans, areas, issue, target_region, target_area, new_id):
+def resolve(footprint, regions, plans, areas, issue, target_region, target_area, new_id, *, retain_empty=()):
     near = max(3, min(24, min(footprint.size) * .025))
     if new_id is not None and not _identifier(new_id):
         raise ValueError("Invalid new region ID.")
-    edited = edit_issue(footprint.shape, regions, issue, (*areas, *plans), target_region=target_region,
-                        target_area=target_area, new_region_id=new_id, nearby_limit=near)
-    return describe(footprint, edited, areas, plans)
+    try:
+        checked = analyze(footprint.shape, regions)
+        patch = _current_issue(checked, issue)
+        edited = edit_issue(footprint.shape, regions, issue, (*areas, *plans), target_region=target_region,
+                            target_area=target_area, new_region_id=new_id, nearby_limit=near, current=checked)
+        if patch.kind == "overlap":
+            edited, result = verify_transfer(footprint.shape, edited, patch, target_region or new_id)
+        else:
+            result = None
+        return describe(footprint, edited, areas, plans, retain_empty=retain_empty, result=result)
+    except GEOSException:
+        raise ValueError("The floor geometry could not be recalculated for this patch. No draft changes were applied.") from None
 
 
 def check_trace(footprint, regions, region_id):
@@ -129,15 +145,17 @@ def review_edit(footprint, regions, action, first, other, points):
     return {"intent": intent, "parts": parts}
 
 
-def check_publish(footprint, regions):
+def check_publish(footprint, regions, *, retain_empty=()):
     if footprint.unresolved:
         raise ValueError("Publish blocked: the Roborock frame contains unclassified map cells.")
     verified = analyze(footprint.shape, regions)
     require_complete(verified)
     if not verified.regions:
         raise ValueError("Publish blocked: no rooms cover the traversable footprint.")
-    approved = [serialize_region(r) for r in sorted(regions, key=lambda r: r.id) if r.area_id]
+    effective_ids = {r.id for r in verified.regions}
+    approved = [serialize_region(r) for r in sorted(regions, key=lambda r: r.id)
+                if r.area_id and (r.id in effective_ids or r.id in retain_empty)]
     displayed = [serialize_region(r) for r in verified.regions]
     if max(sum(_vertices(r["polygons"]) for r in group) for group in (approved, displayed)) > MAX_VERTICES:
         raise ValueError("This map has too many outline vertices to review.")
-    return approved, {r.id for r in verified.regions}
+    return approved, effective_ids

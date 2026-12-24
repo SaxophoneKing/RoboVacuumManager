@@ -128,17 +128,21 @@ def _same_frame(snapshot, layout):
     return layout.get("signature") == signature and layout.get("size") == list(snapshot["footprint"].size)
 
 
-def _draft(fp, msg, areas, floors):
+def _saved_ids(layout):
+    return frozenset(r["id"] for r in layout.get("regions", ()))
+
+
+def _draft(fp, msg, areas, floors, retain_empty=()):
     action = msg["action"]
     regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors,
                                      keep_unused_plans=action == "resolve")
     if action in ("analyze", "trace"):
         if action == "trace":
             check_trace(fp, regions, msg.get("first"))
-        return describe(fp, regions, areas, plans)
+        return describe(fp, regions, areas, plans, retain_empty=retain_empty)
     if action == "resolve":
         return resolve(fp, regions, plans, areas, msg.get("issue"), msg.get("target_region"),
-                       msg.get("target_area"), msg.get("new_id"))
+                       msg.get("target_area"), msg.get("new_id"), retain_empty=retain_empty)
     if action in ("divide", "merge"):
         return review_edit(fp, regions, action, msg.get("first"), msg.get("other"), msg.get("points"))
     raise ValueError("Unknown room draft action.")
@@ -147,18 +151,19 @@ def _draft(fp, msg, areas, floors):
 def _initial_view(fp, layout, stale, areas, floors):
     regions, plans = request_regions(fp.size, [] if stale or not layout else layout["regions"], [], areas, floors,
                                      allow_missing=True)
-    coverage = describe(fp, regions, areas, plans)
+    coverage = describe(fp, regions, areas, plans, retain_empty=_saved_ids(layout or {}) if not stale else ())
     return {"size": list(fp.size), "identity": fp.identity, "unresolved": fp.unresolved,
             "scan": fp.scan, "unknown": fp.unknown,
             "image": b64encode(fp.png).decode("ascii"), "outline": shape_rings(fp.shape), **coverage}
 
 
-def _publish_plan(fp, msg, areas, floors):
+def _publish_plan(fp, msg, areas, floors, retain_empty=()):
     regions, plans = request_regions(fp.size, msg["regions"], msg["new_rooms"], areas, floors)
-    intent, effective_ids = check_publish(fp, regions)
+    # Only previously published IDs can retain dormant outlines, and not if
+    # a request tries to attach a not-yet-created Area to one of them.
+    retain_empty = {r.id for r in regions if r.id in retain_empty and r.area_id in areas}
+    intent, effective_ids = check_publish(fp, regions, retain_empty=retain_empty)
     used = {r["area_id"] for r in intent if r["id"] in effective_ids}
-    if any(r["area_id"] in plans and r["area_id"] not in used for r in intent):
-        raise ValueError("A new Home Assistant Area must have some currently traversable floor.")
     return intent, {key: val for key, val in plans.items() if key in used}
 
 
@@ -229,7 +234,8 @@ async def edit_room_layout(hass, connection, msg):
             snapshot = await _snapshot(hass, context, selected, image_uid)
             _binding_valid(snapshot, old, msg)
             areas, floors = _choices(hass)
-            result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors)
+            retain_empty = _saved_ids(old) if old and _same_frame(snapshot, old) and not msg.get("replace_layout") else ()
+            result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors, retain_empty)
             _source(hass, snapshot)
     except Exception as err:
         _send_error(connection, msg, err)
@@ -251,7 +257,8 @@ async def save_room_layout(hass, connection, msg):
             _binding_valid(snapshot, old, msg)
             fp = snapshot["footprint"]
             areas, floors = _choices(hass)
-            regions, plans = await hass.async_add_executor_job(_publish_plan, fp, msg, areas, floors)
+            retain_empty = _saved_ids(old) if old and _same_frame(snapshot, old) and not msg.get("replace_layout") else ()
+            regions, plans = await hass.async_add_executor_job(_publish_plan, fp, msg, areas, floors, retain_empty)
             latest_context, latest_device, latest_image_uid = _context(hass, connection)
             if (latest_context != context or latest_device != selected or latest_image_uid != image_uid):
                 raise ValueError("The room editor's map binding changed before publishing. Reload first.")

@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace as S
 import unittest
 from unittest.mock import patch
 
-from shapely.geometry import Point, box
+from shapely.geometry import MultiPolygon, Point, Polygon, box
 
 from test_roborock_coverage_adapter import adapter, content, ops
 
@@ -146,17 +146,80 @@ class PublishTests(unittest.IsolatedAsyncioTestCase):
                 await api.save_room_layout(self.hass,self.conn,self.msg)
                 self.assertIn(f'1 {issue}',self.errors[-1][-1]);self.assert_unchanged()
 
-    async def test_an_area_cannot_be_created_for_an_entirely_blocked_outline(self):
+    async def test_entirely_blocked_draft_is_pruned_without_creating_an_area(self):
         blocked=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
         self.msg['regions']=[trace('a','existing',0,4),trace('b','new-entry',4,8),trace('c','existing',8,12)]
         view=api._draft(blocked,{**self.msg,'action':'analyze'},self.areas,{})
         self.assertEqual(view['issues'],[])
-        self.assertFalse(view['can_publish'])
-        self.assertTrue(view['empty_plan'])
+        self.assertTrue(view['can_publish'])
+        self.assertEqual([r['id'] for r in view['regions']],['a','c'])
         self.snapshot['footprint']=blocked
         self.msg['footprint']=blocked.identity
         await api.save_room_layout(self.hass,self.conn,self.msg)
-        self.assertIn('currently traversable floor',self.errors[-1][-1]);self.assert_unchanged()
+        self.assertFalse(self.errors or self.created)
+        self.assertEqual([r['id'] for r in self.store.writes[0]['regions']],['a','c'])
+
+    async def test_overlap_lists_all_claimants_and_accepts_unassigned_owner(self):
+        self.areas['dining']=S(id='dining',name='Dining Room',floor_id=None)
+        base={**self.msg,'new_rooms':[],'action':'analyze','regions':[
+            trace('a','existing',0,7),trace('b',None,3,8),trace('c','dining',4,12),
+            trace('d','existing',8,12)]}
+        view=api._draft(self.fp,base,self.areas,{})
+        selected=next(i for i in view['issues'] if ops.shape_of(i,self.fp.size)[0].equals(box(4,0,7,4)))
+        self.assertEqual(selected['rooms'],['a','b','c'])
+        with self.assertRaisesRegex(ValueError,'suggested'):
+            api._draft(self.fp,{**base,'action':'resolve','issue':selected['id'],'target_region':'d'},self.areas,{})
+        # Commit only the selected authoritative patch, then round-trip the response.
+        base['regions']=[{'id':r['id'],'area_id':r['area_id'],'polygons':r['intent']} for r in view['regions']]
+        await api.edit_room_layout(self.hass,self.conn,{**base,'action':'resolve','issue':selected['id'],'target_region':'b'})
+        self.assertFalse(self.errors or self.created or self.store.writes)
+        after=self.results[0][1]
+        selected_floor=box(4,0,7,4)
+        for room in after['regions']:
+            projected=ops.shape_of(room,self.fp.size)[0]
+            self.assertEqual(projected.intersection(selected_floor).area,12 if room['id']=='b' else 0)
+        self.assertFalse(after['can_publish'])
+        self.assertTrue(any(i['kind']=='void' and ops.shape_of(i,self.fp.size)[0].covers(Point(5,2)) for i in after['issues']))
+        self.assertFalse(any(i['kind']=='overlap' and i['id']==selected['id'] for i in after['issues']))
+        unaffected=next(i for i in view['issues'] if i['rooms']==['c','d'])
+        self.assertTrue(any(i['id']==unaffected['id'] for i in after['issues']))
+
+    def test_collapsed_room_remainders_never_lose_valid_floor_or_become_ghosts(self):
+        fp=S(shape=box(0,0,10,10).union(box(15,0,20,10)),size=(20,10),unresolved=False)
+        fine_edge=Polygon([(0,0),(10,0),(10,2),(14,2),(14,2.0000003),(10,2.0000003),(10,10),(0,10)])
+        kitchen=box(0,0,10,10)
+        tail=box(15,0,20,10)
+        blocked_tail=box(11,5,12,6)
+        self.areas['dining']=S(id='dining',name='Dining Room',floor_id=None)
+        for donor,surviving in [(fine_edge,None),(MultiPolygon([fine_edge,tail]),tail),
+                                (MultiPolygon([fine_edge,blocked_tail]),None)]:
+            with self.subTest(donor=donor.geom_type,surviving=bool(surviving)):
+                regions=[ops.serialize_region(ops.Region('a','existing',kitchen)),
+                         ops.serialize_region(ops.Region('b','dining',donor))]
+                base={'new_rooms':[],'regions':regions,'action':'analyze'}
+                view=api._draft(fp,base,self.areas,{})
+                issue=next(i for i in view['issues'] if i['kind']=='overlap')
+                out=api._draft(fp,{**base,'action':'resolve','issue':issue['id'],'target_region':'a'},self.areas,{})
+                self.assertEqual(out['can_publish'],surviving is not None)
+                self.assertEqual([r['id'] for r in out['regions']],['a','b'] if surviving is not None else ['a'])
+                self.assertTrue(ops.shape_of(out['regions'][0],fp.size)[0].equals(kitchen))
+                self.assertFalse(any(i['kind']=='overlap' for i in out['issues']))
+                if surviving is not None:
+                    self.assertTrue(ops.shape_of(out['regions'][1],fp.size)[0].equals(tail))
+
+    def test_saved_room_without_current_floor_is_hidden_data_but_can_reopen(self):
+        blocked=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))
+        self.areas['dining']=S(id='dining',name='Dining Room',floor_id=None)
+        regions=[trace('a','existing',0,4),trace('b','dining',4,8),trace('c','existing',8,12)]
+        old={**self.old,'regions':regions}
+        view=api._initial_view(blocked,old,False,self.areas,{})
+        self.assertEqual([r['id'] for r in view['regions'] if r['polygons']],['a','c'])
+        self.assertEqual(view['regions'][1]['id'],'b')
+        msg={'new_rooms':[],'regions':regions}
+        intent,_=api._publish_plan(blocked,msg,self.areas,{},api._saved_ids(old))
+        self.assertEqual([r['id'] for r in intent],['a','b','c'])
+        reopened=api._initial_view(self.fp,{**old,'regions':intent},False,self.areas,{})
+        self.assertEqual([r['id'] for r in reopened['regions'] if r['polygons']],['a','b','c'])
 
     def test_schema2_migrates_without_guessing_where_its_outline_was_clipped(self):
         old_fp=adapter.read_footprint(content(3,1,b'\xff\x01\xff'))

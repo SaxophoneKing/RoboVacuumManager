@@ -113,6 +113,38 @@ class RoomCoverageTests(unittest.TestCase):
         for region in result.regions:
             self.assertEqual(region.shape.intersection(middle.shape).area, 80 if region.id == 'b' else 0)
 
+    def test_diagonal_residual_is_recut_without_touching_unrelated_room(self):
+        footprint = box(0, 0, 40, 40).difference(box(8, 8, 16, 24))
+        coordinates = [
+            [(0.85971371348, 10.66309635643), (29.35014869207, 4.25387155799),
+             (33.71248398780, 27.91429453005), (19.35769361034, 24.35255898080)],
+            [(10.49448284269, 2.54740476189), (22.04768415652, 19.08675678625),
+             (37.72017691403, 34.90934837859), (10.05191016061, 33.42458394220)],
+            [(4.51845024681, 3.67501530837), (24.35895493555, 5.36255751086),
+             (27.95223924994, 30.05341316542), (5.38854108127, 27.03464780754)],
+        ]
+        rooms = [Region(k, k, Polygon(points)) for k, points in zip('abc', coordinates)]
+        before = coverage.analyze(footprint, rooms)
+        patch = next(i for i in before.issues if i.kind == 'overlap')
+        self.assertEqual(patch.owners, ('a', 'c'))
+        edited = coverage.edit_issue(footprint, rooms, patch.id, list('abc'), target_region='a')
+        repaired, after = coverage.verify_transfer(footprint, edited, patch, 'a')
+        self.assertIs(next(r for r in repaired if r.id == 'b'), rooms[1])
+        winner = next(r for r in after.regions if r.id == 'a')
+        self.assertEqual(coverage._cut(patch.shape, winner.shape).area, 0)
+        self.assertFalse(any(coverage.intersection(r.shape, patch.shape, grid_size=coverage._GRID).area
+                             for r in after.regions if r.id != 'a'))
+        self.assertTrue(any(i.kind == 'overlap' for i in after.issues))  # Other patches still require review.
+
+    def test_unverified_transfer_fails_instead_of_discarding_other_room_area(self):
+        floor = box(0, 0, 20, 10)
+        rooms = [room('a', (0, 0, 12, 10)), room('b', (8, 0, 20, 10))]
+        [issue] = coverage.analyze(floor, rooms).issues
+        # A broken edit introduced an unrelated claimant. Do not rewrite it.
+        invalid_candidate = [rooms[0], room('b', (12, 0, 20, 10)), room('c', (8, 0, 12, 10))]
+        with self.assertRaisesRegex(ValueError, 'No draft changes'):
+            coverage.verify_transfer(floor, invalid_candidate, issue, 'a')
+
     def test_subpixel_void_is_not_ignored(self):
         check = coverage.analyze(box(0, 0, 20, 10),
                                  [room('a', (0, 0, 10, 10)), room('b', (10.00001, 0, 20, 10))])

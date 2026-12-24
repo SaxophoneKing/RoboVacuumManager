@@ -167,10 +167,10 @@ class CacheAdapterTests(unittest.TestCase):
         blocked=adapter.read_footprint(content(2,1,b'\xff\x01'))
         reopened=adapter.read_footprint(content(2,1,b'\xff\xff'))
         rooms=[ops.Region('a','a',box(0,0,4,4)),ops.Region('b','b',box(4,0,8,4))]
-        view=ops.describe(blocked,rooms,{}, {})
+        view=ops.describe(blocked,rooms,dict.fromkeys(('a','b')),{},retain_empty={'a','b'})
         self.assertTrue(view['can_publish'])
         self.assertEqual(view['regions'][1]['polygons'],[])
-        intent,active=ops.check_publish(blocked,rooms)
+        intent,active=ops.check_publish(blocked,rooms,retain_empty={'a','b'})
         self.assertEqual(active,{'a'})
         self.assertEqual([r['id'] for r in intent],['a','b'])
         active_view=ops.describe(reopened,rooms,{}, {})
