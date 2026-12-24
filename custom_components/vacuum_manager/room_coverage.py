@@ -84,6 +84,12 @@ def _cut(a, b):
     return difference(a, b, grid_size=_GRID)
 
 
+def _polygon_cut(a, b):
+    # Fixed-precision overlay can leave a line or a mixed collection. Keep
+    # all polygonal parts, but never mistake a collapsed edge for room floor.
+    return _join(list(_polygons(_cut(a, b))))
+
+
 def analyze(footprint, regions):
     """Clip outlines and partition the entire footprint by exact owner sets.
 
@@ -168,7 +174,7 @@ def resolution_options(coverage, issue_id, known_area_ids, nearby_limit=0):
     issue = _current_issue(coverage, issue_id)
     assigned = {r.id: r for r in coverage.regions if r.area_id}
     if issue.kind == "overlap":
-        existing = tuple(rid for rid in issue.owners if rid in assigned)
+        existing = issue.owners
     else:
         neighbors = []
         for rid, room in assigned.items():
@@ -182,7 +188,7 @@ def resolution_options(coverage, issue_id, known_area_ids, nearby_limit=0):
 
 
 def edit_issue(footprint, regions, issue_id, known_area_ids, *, target_region=None,
-               target_area=None, new_region_id=None, nearby_limit=0):
+               target_area=None, new_region_id=None, nearby_limit=0, current=None):
     """Recompute the patch and eligible destinations; never accept client geometry.
 
     Pass a suggested existing region ID, or an unused Area ID and a fresh
@@ -191,7 +197,8 @@ def edit_issue(footprint, regions, issue_id, known_area_ids, *, target_region=No
     resolution changes only the verified patch, not unrelated blocked floor.
     """
     regions = tuple(regions)
-    current = analyze(footprint, regions)
+    if current is None:
+        current = analyze(footprint, regions)
     issue = _current_issue(current, issue_id)
     options = resolution_options(current, issue_id, known_area_ids, nearby_limit)
     if target_region is not None:
@@ -202,9 +209,12 @@ def edit_issue(footprint, regions, issue_id, known_area_ids, *, target_region=No
     edited = []
     for room in regions:
         if room.id == target_region:
-            edited.append(replace(room, shape=_join([room.shape, issue.shape])))
+            # An overlap claimant already owns the selected patch. Leave its
+            # outline intact; re-unioning it can re-node a diagonal boundary.
+            edited.append(room if issue.kind == "overlap" else
+                          replace(room, shape=_join([room.shape, issue.shape])))
         elif room.id in issue.owners:
-            remaining = _cut(room.shape, issue.shape)
+            remaining = _polygon_cut(room.shape, issue.shape)
             if not remaining.is_empty:
                 edited.append(replace(room, shape=remaining))
         else:
@@ -212,6 +222,41 @@ def edit_issue(footprint, regions, issue_id, known_area_ids, *, target_region=No
     if target_region is None:
         edited.append(Region(new_region_id, target_area, issue.shape))
     return tuple(edited)
+
+
+def verify_transfer(footprint, regions, issue, winner):
+    """Check the exact patch after reprojection, repairing boundary roundoff if possible."""
+    for attempt in range(3):
+        checked = analyze(footprint, regions)
+        changes = {}
+        for room in checked.regions:
+            if room.id == winner:
+                missing = _polygon_cut(issue.shape, room.shape)
+                if not missing.is_empty:
+                    changes[room.id] = missing
+            else:
+                stray = intersection(room.shape, issue.shape, grid_size=_GRID)
+                if stray.area > 0:
+                    changes[room.id] = _join(list(_polygons(stray)))
+        if not any(r.id == winner for r in checked.regions):
+            break
+        if not changes:
+            return regions, checked
+        if attempt == 2 or set(changes) - {winner, *issue.owners}:
+            break
+        # Recut only measurable residuals inside the selected patch. No
+        # buffering or area tolerance, and never rewrite an unrelated room.
+        repaired = []
+        for room in regions:
+            if room.id not in changes:
+                repaired.append(room)
+                continue
+            piece = changes[room.id]
+            shape = _join([room.shape, piece]) if room.id == winner else _polygon_cut(room.shape, piece)
+            if not shape.is_empty:
+                repaired.append(replace(room, shape=shape))
+        regions = tuple(repaired)
+    raise ValueError("The selected overlap could not be transferred cleanly. No draft changes were applied.")
 
 
 def assign_issue(footprint, regions, issue_id, known_area_ids, **target):
