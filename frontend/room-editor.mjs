@@ -98,6 +98,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <summary>Robot rooms &amp; Assist</summary>
           <p>Compare the current robot rooms with the published Home Assistant Areas. This check never commands the robot.</p>
           <button id="check-native" type="button">Check robot-room links</button>
+          <button id="plan-native" type="button">Preview robot changes</button>
+          <section id="native-plan" hidden aria-label="Published robot room change preview">
+            <p id="native-plan-summary" role="status"></p>
+            <label id="native-step-label" hidden>Show proposed change on map <select id="native-step"></select></label>
+          </section>
           <p id="native-summary" role="status"></p><ul id="native-results" hidden></ul>
           <label id="native-pick-label" hidden>Preview robot segment on map <select id="native-pick"></select></label>
           <button id="native-adopt" type="button" hidden>Use outline for selected room</button>
@@ -167,7 +172,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('save').onclick=()=>void this._save();
     this.q('native-preview').onclick=()=>void this._previewNative();
     this.q('check-native').onclick=()=>void this._inspectNative();
-    this.q('native-pick').onchange=()=>this._render();
+    this.q('plan-native').onclick=()=>void this._inspectNative(true);
+    this.q('native-step').onchange=()=>{this.q('native-pick').value='';this._render();};
+    this.q('native-pick').onchange=()=>{this.q('native-step').value='';this._render();};
     this.q('native-links').ontoggle=()=>this._render();
     this.q('native-adopt').onclick=()=>void this._adoptNative();
   }
@@ -510,10 +517,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
       };
     });
   }
-  async _inspectNative(){
+  async _inspectNative(plan=false){
     this._native=null;
     await this._perform(async()=>{
-      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/native_links'});
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/native_links',...(plan?{plan_boundaries:true}:{})});
       return ()=>{this._native=result;this._setStatus('Checked the cached robot map. Nothing was written.');};
     },true);
   }
@@ -530,6 +537,36 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!window.confirm(`Use native segment ${outline.id} as the outline for ${this._roomName(room)}? The draft keeps its Area assignment. Nothing is written to the robot.`))return;
     await this._update(this.regions,this.newRooms,{action:'native_adopt',first:room.id,
       native_segment:outline.id,native_outline_key:outline.outline_key},room.id);
+  }
+  _nativePlanStep(){
+    const data=this._native,plan=data?.boundary_plan;
+    if(!plan||this.dirty||this.stale||this._needsRefresh||!this.q('native-links').open||
+      data.footprint!==this._source?.identity||data.signature!==this._data?.signature||
+      data.revision!==(this._data?.layout?.revision||0))return null;
+    const value=this.q('native-step').value;
+    return value===''?null:plan.steps[Number(value)]||null;
+  }
+  _renderNativePlan(data,stale){
+    const button=this.q('plan-native');
+    button.disabled=this.q('check-native').disabled||Boolean(this.dirty||this.mode||this.pending||this.review);
+    button.title=this.dirty?'Uses the published layout, not a draft. Save intended edits or reload the published layout.':'';
+    const plan=data?.boundary_plan,panel=this.q('native-plan'),picker=this.q('native-step');
+    panel.hidden=!plan||Boolean(stale)||this.dirty;
+    if(panel.hidden)return;
+    if(picker._rendered!==plan){
+      picker._rendered=plan;
+      const ref=id=>/^\d+$/.test(id)?`segment ${id}`:`preview part ${id}`;
+      picker.replaceChildren(option('','Choose a step…'),...plan.steps.map((step,i)=>option(String(i),
+        step.kind==='split'?`${i+1}. Split ${ref(step.inputs[0])}: ${step.groups.map(g=>g.join(' + ')).join(' | ')}`:
+          `${i+1}. Merge ${step.inputs.map(ref).join(' and ')} → ${step.groups[0].join(' + ')}`)));
+    }
+    this.q('native-step-label').hidden=!plan.steps.length;
+    this.q('native-plan-summary').textContent=`${plan.robot_count} current robot segments; ${plan.target_count} published Areas; ${plan.projected_count} after ${plan.steps.length} simulated edit(s). `+
+      (plan.status==='matches'?'The robot already matches one-to-one.':plan.status==='planned'?'The simulated room count and boundaries match one-to-one.':
+        `No complete match is planned. ${plan.unplanned.length?'Unresolved Areas: '+plan.unplanned.join(', ')+'. ':''}`)+
+      (plan.unsegmented?' Some traversable floor has no native segment.':'')+
+      (plan.limited?' The preview reached its planning limit.':'')+
+      ' Preview only. No edits sent. Later steps must be recalculated from the robot’s actual map.';
   }
   _renderNative(editBlocked,chosen){
     this.q('check-native').disabled=!this._source||this._loading||this._busy||this._needsRefresh;
@@ -560,6 +597,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const adopt=this.q('native-adopt');
     adopt.hidden=!this._nativeOutline()||this.stale||this.replaceLayout;
     adopt.disabled=editBlocked||!chosen;
+    this._renderNativePlan(data,stale);
   }
   async _previewNative(){
     if(!this.review||!this._publishable())return;
@@ -650,6 +688,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(native){
       const preview=this._path(native.polygons,'#ff79da',.25,false);
       preview.setAttribute('stroke-dasharray','6 4');sketch.append(preview);
+    }
+    const boundaryStep=!this.mode&&!this.review&&!this.pending&&this._nativePlanStep();
+    if(boundaryStep){
+      for(const line of boundaryStep.lines){
+        sketch.append(this._surfaceLine(line,boundaryStep.kind==='split'?'#52e4ff':'#ff79da',4,true));
+      }
     }
     if(this.points.length&&!parts&&!this.pending?.ready){
       const line=svg('polyline');line.setAttribute('points',this.points.map(tuple).join(' '));line.setAttribute('fill','none');

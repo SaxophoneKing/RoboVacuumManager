@@ -257,3 +257,25 @@ test('robot link inventory can be inspected against a stale layout without publi
   assert.equal(e._native,data);
   assert.equal(e.stale,true);
 });
+
+
+test('boundary planning asks only for read-only published data',async()=>{
+  const e=editor(),sent=[];e._render=()=>{};e._setStatus=()=>{};
+  e._hass={callWS:async msg=>{sent.push(msg);return {boundary_plan:null};}};
+  await e._inspectNative(true);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].type,'vacuum_manager/room_layout/native_links');
+  assert.equal(sent[0].plan_boundaries,true);
+});
+
+test('a boundary is highlighted only on the same published frame and revision',()=>{
+  const e=editor(),step={kind:'split',lines:[]};
+  e.dirty=false;e._data={signature:'frame',layout:{revision:4}};
+  e._native={signature:'frame',revision:4,footprint:'token',boundary_plan:{steps:[step]}};
+  e.q=id=>({'native-links':{open:true},'native-step':{value:'0'}}[id]);
+  assert.equal(e._nativePlanStep(),step);
+  e.dirty=true;
+  assert.equal(e._nativePlanStep(),null);
+  e.dirty=false;e._data.layout.revision=5;
+  assert.equal(e._nativePlanStep(),null);
+});
