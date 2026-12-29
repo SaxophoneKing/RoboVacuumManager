@@ -7,7 +7,7 @@ class FakeElement {
   constructor(tag){this.tag=tag;this.children=[];this.attributes={};this.dataset={};this.style={};}
   setAttribute(key,value){this.attributes[key]=String(value);}
   append(...args){this.children.push(...args);}
-  replaceChildren(){this.children=[];}
+  replaceChildren(...args){this.children=args;}
 }
 function editor(){
   let element;
@@ -278,4 +278,19 @@ test('a boundary is highlighted only on the same published frame and revision',(
   assert.equal(e._nativePlanStep(),null);
   e.dirty=false;e._data.layout.revision=5;
   assert.equal(e._nativePlanStep(),null);
+});
+
+test('native plan shows overlap, protected rooms, and a concrete blocked grid cell',()=>{
+  const e=editor();e.dirty=false;
+  const nodes=new Map();
+  e.q=id=>{if(!nodes.has(id))nodes.set(id,new FakeElement('div'));return nodes.get(id);};
+  const plan={robot_count:2,target_count:3,projected_count:2,status:'blocked',steps:[],unplanned:['Dining','Kitchen'],
+    inventory:[{segment:'1',areas:['Bedroom'],protected:true},{segment:'3',areas:['Dining','Kitchen'],protected:false}],
+    blockers:[{segment:'3',areas:['Dining','Kitchen'],checks:[{reason:'grid_changed',count:1,cell:{row:4,column:7}}]}]};
+  e._renderNativePlan({boundary_plan:plan},false);
+  assert.match(e.q('native-plan-inventory').children[0].textContent,/Bedroom.*protected/);
+  assert.match(e.q('native-plan-blockers').children[0].textContent,/segment 3.*Dining, Kitchen.*grid column 7, row 4/);
+  assert.match(e.q('native-plan-summary').textContent,/No edits sent/);
+  e._renderNativePlan({boundary_plan:plan},true);
+  assert.equal(e.q('native-plan').hidden,true);
 });

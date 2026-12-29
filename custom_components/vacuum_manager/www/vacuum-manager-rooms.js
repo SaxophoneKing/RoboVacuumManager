@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.2 / build e272b60a3670281bb695
+// Vacuum Manager Room Editor 0.3.3 / build 0d5b600e5f64cf13d25d
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'e272b60a3670281bb695';
+const ROOM_BUILD = '0d5b600e5f64cf13d25d';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -150,6 +150,17 @@ const NATIVE_LINK_STATUS = {
   calibration_changed:'Review the saved layout and its calibration before using Space Clean.',
   invalid_layout:'The published layout has incomplete coverage or missing Areas.',
   current:'Comparing the published layout with the current cached robot map. Live cleaning rechecks the map.',
+};
+const PLAN_CHECKS = {
+  disconnected_segment:'The segment is disconnected.', no_straight_transition:'No straight shared transition was found inside this segment.',
+  not_two_pieces:'The proposed line does not cut the segment into exactly two pieces.',
+  crosses_area:'Extending the cut would divide a Home Assistant Area.',
+  disconnected_cut:'The published transition does not make one continuous cut between two connected pieces.',
+  rounding_changes_cut:'Endpoint rounding changes the number of pieces.', invalid_coordinates:'The cut endpoints are out of range.',
+  grid_tie:'A floor cell centre lies on the published or rounded cut.', grid_changed:'Rounding assigns a floor cell to the other side.',
+  partial_cell:'Rounding changes a clipped floor cell.', no_floor_cell:'One side has no verified floor cell centre.',
+  grid_limit:'The floor-grid verification limit was reached.', search_limit:'The cut-search limit was reached.',
+  no_verified_rejoin:'No complete split/merge sequence was found for this piece.',
 };
 const SURFACE_COLOR = '#52e4ff';
 const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
@@ -230,6 +241,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <section id="native-plan" hidden aria-label="Published robot room change preview">
             <p id="native-plan-summary" role="status"></p>
             <label id="native-step-label" hidden>Show proposed change on map <select id="native-step"></select></label>
+            <details><summary>Current robot segment overlaps</summary><ul id="native-plan-inventory"></ul></details>
+            <section id="native-plan-blocker-box" hidden aria-label="Unresolved native boundaries">
+              <p>Unresolved segments and rejected checks</p><ul id="native-plan-blockers"></ul>
+            </section>
           </section>
           <p id="native-summary" role="status"></p><ul id="native-results" hidden></ul>
           <label id="native-pick-label" hidden>Preview robot segment on map <select id="native-pick"></select></label>
@@ -685,12 +700,24 @@ class VacuumManagerRoomEditor extends HTMLElement {
       picker._rendered=plan;
       const ref=id=>/^\d+$/.test(id)?`segment ${id}`:`preview part ${id}`;
       picker.replaceChildren(option('','Choose a step…'),...plan.steps.map((step,i)=>option(String(i),
-        step.kind==='split'?`${i+1}. Split ${ref(step.inputs[0])}: ${step.groups.map(g=>g.join(' + ')).join(' | ')}`:
-          `${i+1}. Merge ${step.inputs.map(ref).join(' and ')} → ${step.groups[0].join(' + ')}`)));
+        step.kind==='split'?`${i+1}. Split ${ref(step.inputs[0])}: ${step.groups.map(g=>g.join(' + ')).join(' | ')}${step.grid_equivalent?' (same floor-cell assignments)':''}`:
+          `${i+1}. ${step.temporary?'Temporary merge':'Merge'} ${step.inputs.map(ref).join(' and ')} → ${step.groups[0].join(' + ')}`)));
+      const row=text=>{const li=document.createElement('li');li.textContent=text;return li;};
+      this.q('native-plan-inventory').replaceChildren(...(plan.inventory||[]).map(entry=>row(
+        `Robot segment ${entry.segment}: ${entry.areas.join(', ')||'No Area overlap'}${entry.protected?' (already matches; protected)':''}.`)));
+      const blockers=plan.blockers||[];
+      this.q('native-plan-blocker-box').hidden=!blockers.length;
+      this.q('native-plan-blockers').replaceChildren(...blockers.map(entry=>{
+        const checks=entry.checks.map(({reason,count,cell})=>{
+          const where=cell?` Example: grid column ${cell.column}, row ${cell.row} (from top left).`:'';
+          return `${PLAN_CHECKS[reason]||'No verified edit.'}${where}${count>1?` (${count} candidates)`:''}`;
+        });
+        return row(`${ref(entry.segment)} (${entry.areas.join(', ')||'unassigned'}): ${checks.join(' ')}`);
+      }));
     }
     this.q('native-step-label').hidden=!plan.steps.length;
     this.q('native-plan-summary').textContent=`${plan.robot_count} current robot segments; ${plan.target_count} published Areas; ${plan.projected_count} after ${plan.steps.length} simulated edit(s). `+
-      (plan.status==='matches'?'The robot already matches one-to-one.':plan.status==='planned'?'The simulated room count and boundaries match one-to-one.':
+      (plan.status==='matches'?'The robot already matches one-to-one.':plan.status==='planned'?'The simulation reaches one segment per Area and preserves intended floor-cell assignments.':
         `No complete match is planned. ${plan.unplanned.length?'Unresolved Areas: '+plan.unplanned.join(', ')+'. ':''}`)+
       (plan.unsegmented?' Some traversable floor has no native segment.':'')+
       (plan.limited?' The preview reached its planning limit.':'')+
