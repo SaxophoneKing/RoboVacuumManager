@@ -15,6 +15,7 @@ from homeassistant.helpers.storage import Store
 from ._release import BUILD_ID
 from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_UID
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
+from .native_area_links import adopt_outline, inspect_links
 from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .room_layout import shape_rings
@@ -30,6 +31,7 @@ def setup_room_api(hass):
     websocket_api.async_register_command(hass, get_room_layout)
     websocket_api.async_register_command(hass, save_room_layout)
     websocket_api.async_register_command(hass, edit_room_layout)
+    websocket_api.async_register_command(hass, get_native_links)
 
 
 def _context(hass, connection):
@@ -221,6 +223,38 @@ async def get_room_layout(hass, connection, msg):
     connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/native_links"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def get_native_links(hass, connection, msg):
+    store, lock = hass.data[_KEY]
+    try:
+        async with lock:
+            layout = await store.async_load() or {}
+            context, selected, image_uid = _context(hass, connection)
+            snap = await _snapshot(hass, context, selected, image_uid)
+            fp = snap["footprint"]
+            if not layout.get("regions"):
+                status = "not_published"
+            elif not _same_frame(snap, layout) or layout.get("footprint") != fp.identity:
+                status = "map_changed"
+            elif layout.get("native_sync") == "unconfirmed":
+                status = "unconfirmed"
+            elif layout.get("space_calibration") != snap["context"]["legacy_signature"]:
+                status = "calibration_changed"
+            else:
+                status = "current"
+            areas, floors = _choices(hass)
+            result = await hass.async_add_executor_job(inspect_links, snap, layout, areas, floors, status)
+            _source(hass, snap)
+            result.update(footprint=fp.identity, signature=snap["context"]["signature"],
+                          revision=layout.get("revision", 0), writer_available=callable(hass.data.get(WRITER_KEY)))
+    except Exception as err:
+        _send_error(connection, msg, err)
+        return
+    connection.send_result(msg["id"], result)
+
+
 _COMMON = {
     vol.Required("signature"): str,
     vol.Required("footprint"): str,
@@ -249,6 +283,8 @@ _COMMON = {
     vol.Optional("surface_corners"): int,
     vol.Optional("surface_target"): str,
     vol.Optional("surface_manual"): bool,
+    vol.Optional("native_segment"): int,
+    vol.Optional("native_outline_key"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -269,6 +305,8 @@ async def edit_room_layout(hass, connection, msg):
 
                 result = await hass.async_add_executor_job(review)
                 result['writer_available'] = callable(hass.data.get(WRITER_KEY))
+            elif msg['action'] == 'native_adopt':
+                result = await hass.async_add_executor_job(adopt_outline, snapshot, msg, areas, floors, retain_empty)
             else:
                 result = await hass.async_add_executor_job(_draft, snapshot["footprint"], msg, areas, floors, retain_empty)
             _source(hass, snapshot)
