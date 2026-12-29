@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 from shapely import difference, intersection, union_all
-from shapely.errors import GEOSException
+from shapely.errors import ShapelyError
 from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
@@ -12,7 +12,7 @@ from .native_boundary_plan import (
     MAX_GRID_CHECKS, MAX_MERGE_TRIALS, MAX_TRIALS,
     _preview_lines, _same,
 )
-from .native_finite_cut import finite_strokes, assess_stroke
+from .native_finite_cut import assess_stroke, finite_strokes, start_stroke_trace
 from .room_coverage import _join, _polygons
 from .space_plan import GRID
 
@@ -107,7 +107,11 @@ def first_edit_review(target, native, fp, names):
             if len(core_parts) < 2:
                 continue
             transitions = True
-            strokes = list(finite_strokes(core_parts))
+            try:
+                strokes = list(finite_strokes(core_parts))
+            except ShapelyError:
+                rejected('seam_extraction_failed')
+                continue
             if not strokes:
                 rejected('no_straight_transition')
                 continue
@@ -122,26 +126,32 @@ def first_edit_review(target, native, fp, names):
                     exhausted = True
                     break
                 budget['cuts'] -= 1
+                trace = start_stroke_trace(stroke)
+                traced(trace)
+                result, _ = assess_stroke(core, core_parts, stroke, fp.frame, budget, trace=trace)
+                if result is None:
+                    rejected(trace['reason'], trace['cell'])
+                    continue
+                pieces, groups, rounded = result
+                operation = 'detached_projection'
                 try:
-                    result, trace = assess_stroke(core, core_parts, stroke, fp.frame, budget)
-                    traced(trace)
-                    if result is None:
-                        rejected(trace['reason'], trace['cell'])
-                        continue
-                    pieces, groups, stroke = result
-                    projected, kept, reasons = account_for_detached(stroke, groups, pieces, detached)
+                    projected, kept, reasons = account_for_detached(rounded, groups, pieces, detached)
                     unresolved = sum(reasons.values())
+                    operation = 'projected_coverage'
                     if not unresolved and not _same(shape, union_all(projected, grid_size=GRID)):
-                        rejected('geometry_check_failed')
+                        trace.update(reason='incomplete_target', error_step=operation)
+                        rejected('incomplete_target')
                         continue
-                except GEOSException:
+                    operation = 'whole_space_comparison'
+                    # A connected-floor-only preview is useful, but no Space is
+                    # claimed complete while any detached ownership is unresolved.
+                    completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
+                                                       if len(side) == 1 and _same(piece, target[side[0]])]
+                except ShapelyError:
+                    trace.update(reason='geometry_check_failed', error_step=operation)
                     rejected('geometry_check_failed')
                     continue
-                # A connected-floor-only preview is useful, but no Space is
-                # claimed complete while any detached ownership is unresolved.
-                completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
-                                                   if len(side) == 1 and _same(piece, target[side[0]])]
-                current = _Divide(stroke, groups, completed, core.area, kept, unresolved, trace)
+                current = _Divide(rounded, groups, completed, core.area, kept, unresolved, trace)
                 if best is None or current.rank > best[0].rank:
                     best = current, reasons
                 if len(completed) == 2:

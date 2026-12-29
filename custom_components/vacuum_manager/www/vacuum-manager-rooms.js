@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.10 / build 25251c2e1b9a09a427f3
+// Vacuum Manager Room Editor 0.3.11 / build 45165cefb5e9521699c5
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '25251c2e1b9a09a427f3';
+const ROOM_BUILD = '45165cefb5e9521699c5';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -138,6 +138,7 @@ const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
+  seam_extraction_failed:'The geometry engine could not extract a divider from the published boundaries',
   finite_piece_count:'The finite stroke did not produce exactly two floor pieces',
   detached_floor:'This merge would involve disconnected floor pieces and was not modeled',
   detached_owner_unresolved:'A detached piece could not be assigned to one output from published ownership alone',
@@ -167,6 +168,18 @@ const FIRST_EDIT_CHECKS = {
   grid_limit:'The floor-grid check reached its limit',
   merge_search_limit:'The merge search reached its limit',
   unsegmented:'This floor has no current Roborock segment ID',
+};
+const STROKE_STEPS = {
+  published_split:'splitting the connected floor with the published stroke',
+  published_ownership:'checking published Space ownership',
+  published_coverage:'checking published floor coverage',
+  round_endpoints:'converting the endpoints to robot coordinates',
+  rounded_split:'splitting the connected floor after rounding',
+  rounded_comparison:'comparing the rounded split with the published split',
+  floor_grid:'checking floor-grid cells',
+  detached_projection:'checking detached floor ownership',
+  projected_coverage:'checking projected floor coverage',
+  whole_space_comparison:'comparing the result with whole published Spaces',
 };
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
@@ -735,9 +748,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _trialSummary(trial){
     const pos=({x,y})=>`(${Number(x.toFixed(2))}, ${Number(y.toFixed(2))})`;
     const [a,b]=trial.endpoints;
+    const spans=trial.span_count==null?'Crossed floor unavailable':`${trial.span_count} interior floor span(s)`;
+    const pieces=trial.piece_count==null?'piece count unavailable':`${trial.piece_count} piece(s) from the checked component`;
+    const prior=trial.piece_count==null&&trial.published_piece_count!=null?
+      ` (published stroke produced ${trial.published_piece_count})`:'';
+    const step=STROKE_STEPS[trial.error_step];
     return `${trial.stage==='rounded'?'Rounded':'Published'} stroke: A ${pos(a)} → B ${pos(b)} (map pixels). `+
-      `${trial.span_count} interior floor span(s), ${trial.piece_count} piece(s) from the checked component. `+
+      `${spans}, ${pieces}${prior}. `+
       (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
+      (step?` Step: ${step}.`:'')+
       (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'');
   }
   _drawNativeTrial(trial,sketch){
@@ -752,8 +771,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
       text.setAttribute('font-size',radius*2);text.textContent=i?'B':'A';sketch.append(dot,text);
     }
     const notice=this.q('native-overlay-notice');notice.hidden=false;
-    notice.textContent=`${this._trialSummary(trial)} Gold marks the crossed floor${trial.span_count>trial.crossings.length?
-      ` (showing ${trial.crossings.length} of ${trial.span_count} spans)`:''}. Read-only preview.`;
+    const legend=trial.span_count==null?'Endpoints only; crossed floor could not be measured.':
+      trial.span_count>trial.crossings.length?`Gold shows ${trial.crossings.length} of ${trial.span_count} crossed floor spans.`:
+      trial.crossings.length?'Gold marks the crossed floor.':'The stroke crossed no interior floor.';
+    notice.textContent=`${this._trialSummary(trial)} ${legend} Read-only preview.`;
   }
   _showNativeAttempt(attempt,button){
     if(!this._canInspectNativeGeometry())return;
