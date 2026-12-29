@@ -133,12 +133,25 @@ def _nudge(stroke):
     return LineString([(x - dx * eps, y - dy * eps), (a + dx * eps, b + dy * eps)])
 
 
-def _rounded_stroke(stroke, frame):
-    left, top, _, height, pitch = frame
-    ends = [tuple(round(v) for v in p) for p in to_robot(stroke, frame).coords]
+def _robot_endpoints_mm(stroke, frame):
+    """Encode the two finite endpoints using the verified V1 transform."""
+    coords = list(to_robot(stroke, frame).coords)
+    if len(coords) != 2:
+        return None
+    ends = [tuple(round(v) for v in p) for p in coords]
     if ends[0] == ends[1] or any(not 0 <= v <= 65535 for p in ends for v in p):
         return None
+    return ends
+
+
+def _stroke_from_robot_mm(ends, frame):
+    left, top, _, height, pitch = frame
     return LineString([((u/50-left)*pitch, (height-1+top-v/50)*pitch) for u,v in ends])
+
+
+def _rounded_stroke(stroke, frame):
+    ends = _robot_endpoints_mm(stroke, frame)
+    return None if ends is None else _stroke_from_robot_mm(ends, frame)
 
 
 def _grid_check(core, parts, strokes, frame, budget):

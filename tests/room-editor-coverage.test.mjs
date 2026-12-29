@@ -382,3 +382,22 @@ test('grid-verified preview labels both comparisons and never claims an exact pr
   assert.match(text,/Exact polygon equality is not asserted/);
   assert.equal(calls.length,0);
 });
+
+test('native divide payload is display only and hidden when stale or unavailable',()=>{
+  const {e,calls}=draftEditor();
+  const payload={method:'split_segment', params:{data:[3,1600,5050,1600,4950],need_retry:1}};
+  const preview={status:'ready',sent:false,map_flag:0,map_index:111,segment:3,published_revision:9,
+    verification:'grid', endpoints_mm:[[1600,5050],[1600,4950]],payload};
+  e._renderSplitDryRun({revision:9,split_dry_run:preview});
+  assert.equal(e.q('native-split-payload').hidden,false);
+  assert.deepEqual(JSON.parse(e.q('native-split-payload').textContent),payload);
+  assert.match(e.q('native-split-context').textContent,/Active map flag 0.*V1 map index 111.*published layout 9.*native segment 3/);
+  assert.match(e.q('native-split-note').textContent,/was not sent.*final-reply path are unverified/);
+  assert.equal(calls.length,0);
+  e._renderSplitDryRun({revision:10,split_dry_run:preview});
+  assert.equal(e.q('native-split-payload').hidden,true);
+  assert.equal(e.q('native-split-payload').textContent,'');
+  e._renderSplitDryRun({revision:9,split_dry_run:{status:'unavailable',sent:false,reason:'No verified divide.'}});
+  assert.equal(e.q('native-split-context').textContent,'No verified divide.');
+  assert.equal(e.q('native-split-payload').hidden,true);
+});
