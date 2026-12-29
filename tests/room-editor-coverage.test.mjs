@@ -9,6 +9,7 @@ class FakeElement {
   append(...args){this.children.push(...args);}
   replaceChildren(...args){this.children=args;if(this.tag==='select')this.value=args[0]?.value||'';}
   get options(){return this.children;}
+  focus(){}
 }
 function editor(){
   let element;
@@ -348,4 +349,100 @@ test('native plan shows overlap, protected rooms, and a concrete blocked grid ce
   assert.match(e.q('native-plan-summary').textContent,/No edits sent/);
   e._renderNativePlan(null,true);
   assert.equal(e.q('native-plan').hidden,true);
+});
+
+function draftEditor() {
+  const e=editor(),nodes=new Map(),calls=[];
+  Object.assign(e,{_robotWorkspace:true,_data:{signature:'frame',revision:0},_size:[12,10],
+    _source:{identity:'footprint',outline,unresolved:0,surfaceId:'scan'},regions:[],issues:[],points:[],undo:[],dirty:false});
+  e.q=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new FakeElement(id),{
+      toggleAttribute(key,on){this[key]=on;},focus(){},querySelector(){return this.image??=new FakeElement('image');},
+    }));
+    return nodes.get(id);
+  };
+  const seed=[{id:'robot-1',area_id:null,polygons:outline},{id:'robot-2',area_id:null,polygons:clipped}];
+  const a={id:'robot-1',area_id:null,polygons:clipped},b={id:'zone-3',area_id:null,polygons:outline};
+  const choices=[{id:'drawn',lines:[[{x:2,y:0},{x:4,y:6}]],changes:[a,b]},
+    {id:'robot',lines:[[{x:2,y:0},{x:2,y:6}]],changes:[{...a,polygons:outline},b]}];
+  let saved=null;
+  e._hass={user:{is_admin:true},callWS:async msg=>{
+    calls.push(msg);
+    if(msg.action==='get')return {build_id:e.testBuild,signature:'frame',revision:saved?1:0,regions:saved||[],
+      source:{image:'QQ==',size:[12,10],identity:'footprint',unresolved:0,surface_id:'scan',outline}};
+    if(msg.action==='start')return {regions:seed};
+    if(msg.action==='divide')return {choices};
+    if(msg.action==='merge')return {choices:[{id:'merge',lines:[],changes:[seed[0]]}]};
+    if(msg.action==='save'){saved=msg.regions;return {revision:1,regions:saved};}
+    throw new Error(`unexpected action: ${msg.action}`);
+  }};
+  e._point=event=>event.point;
+  return {e,calls,seed,choices};
+}
+
+test('robot draft is separate, preview requires explicit choice, undo restores and save reopens geometry only',async()=>{
+  const {e,calls,seed,choices}=draftEditor();
+  await e._load();
+  assert.equal(e.q('published-top').hidden,true);
+  assert.equal(e.q('published-bottom').hidden,true);
+  assert.equal(e.q('robot-top').hidden,false);
+  assert.equal(e.q('robot-save').disabled,true);
+  await e._startRobotDraft();
+  assert.equal(e.regions,seed);
+  assert.equal(e.q('robot-save').disabled,false);
+  e._bindRobot();
+  e._robotTool('divide');
+  e._robotMapClick({point:{x:3,y:0}});
+  assert.equal(e.points.length,1);
+  e._robotMapClick({point:{x:3,y:6}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.at(-1).first,'robot-1');
+  assert.equal(calls.at(-1).new_id,'zone-3');
+  assert.equal(calls.at(-1).surface_id,'scan');
+  assert.equal(JSON.stringify(calls.at(-1).points),'[[3,0],[3,6]]');
+  assert.equal(e.regions,seed);
+  assert.equal(e.pending.choice,0);
+  assert.equal(e.q('robot-save').disabled,true);
+  const buttons=e.q('robot-picks').children;
+  assert.deepEqual(buttons.map(b=>b.textContent),['Drawn line','Original robot divider']);
+  buttons[1].onclick();
+  assert.equal(e.regions,seed);
+  e.q('robot-apply').onclick();
+  assert.equal(e.regions[0],choices[1].changes[0]);
+  assert.equal(e.regions[1],seed[1]);
+  assert.equal(e.regions[2].id,'zone-3');
+  e.q('robot-undo').onclick();
+  assert.equal(e.regions,seed);
+  await e._saveRobot();
+  await e._load();
+  assert.equal(e.regions,seed);
+  assert.equal(e.dirty,false);
+  assert.equal(e._data.revision,1);
+  assert.ok(calls.every(c=>c.type.endsWith('/robot_draft')&&!('new_rooms' in c)&&!('sync_native' in c)));
+});
+
+test('merge does not apply on selection and cancellation leaves both zones unchanged',async()=>{
+  const {e,calls,seed}=draftEditor();
+  await e._load();await e._startRobotDraft();
+  e._robotTool('merge');e.q('robot-zones').children[1].onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.at(-1).action,'merge');
+  assert.equal(calls.at(-1).other,'robot-2');
+  assert.equal(e.regions,seed);
+  assert.equal(e.q('robot-cancel').textContent,'Keep current zones');
+  e._cancelRobot();
+  assert.equal(e.regions,seed);
+  assert.equal(e.pending,null);
+});
+
+test('map refresh does not transplant dirty draft geometry onto a changed footprint',async()=>{
+  const {e,seed}=draftEditor();
+  await e._load();await e._startRobotDraft();
+  e._hass.callWS=async()=>({build_id:e.testBuild,signature:'frame',revision:0,regions:[],
+    source:{image:'QQ==',size:[12,10],identity:'changed',unresolved:0,outline}});
+  await e._loadRobot(true);
+  assert.equal(e.regions,seed);
+  assert.equal(e._source.identity,'footprint');
+  assert.equal(e.q('robot-save').disabled,true);
+  assert.match(e.q('status').textContent,/Draft kept in this tab/);
 });

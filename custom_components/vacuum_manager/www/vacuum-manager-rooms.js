@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.4 / build 97879faeb16c6e634e4d
+// Vacuum Manager Room Editor 0.3.5 / build b91ed05e20761456b3dd
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '97879faeb16c6e634e4d';
+const ROOM_BUILD = 'b91ed05e20761456b3dd';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -166,6 +166,7 @@ const PLAN_CHECKS = {
 const SURFACE_COLOR = '#52e4ff';
 const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
 const draftRegions = regions => regions.map(r=>r.intent?{id:r.id,area_id:r.area_id,polygons:r.intent}:r);
+const zoneNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
 class VacuumManagerRoomEditor extends HTMLElement {
@@ -196,13 +197,23 @@ class VacuumManagerRoomEditor extends HTMLElement {
         .muted{color:var(--secondary-text-color)}
         dialog{max-width:min(440px,85vw);background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:12px;padding:20px}
         dialog::backdrop{background:#0007}dialog label{display:grid;gap:4px;margin:10px 0}
-        #review,#change{padding:10px;border:1px solid var(--primary-color);border-radius:7px;margin:10px 0}
+        #review,#change,#robot-review{padding:10px;border:1px solid var(--primary-color);border-radius:7px;margin:10px 0}
         [hidden]{display:none!important}
       </style>
       <main>
         <header><a href="/config/integrations">← Devices &amp; services</a><h1>Vacuum Manager · Room Editor</h1></header>
-        <p class="muted">Define rooms on the existing map. This editor does not start cleaning or change the robot’s map.</p>
+        <p class="muted" id="workspace-help"></p>
         <p id="status" role="status" aria-live="polite">Loading the configured map…</p>
+        <div id="robot-top">
+          <div class="tools">
+            <button id="robot-start" class="primary">Start from robot map</button>
+            <button id="robot-divide">Divide</button><button id="robot-merge">Merge</button>
+            <button id="robot-undo">Undo</button><button id="robot-save" class="primary">Save draft</button>
+            <button id="robot-refresh">Refresh map</button><button id="robot-reload">Reload saved draft</button>
+          </div>
+          <p id="robot-summary" class="muted"></p>
+        </div>
+        <div id="published-top" hidden>
         <div class="tools">
           <button id="trace">Trace room</button><button id="retrace">Retrace selected room</button><button id="divide">Divide</button><button id="merge">Merge</button>
           <button id="findsurface">Find surface changes</button><button id="picksurface">Pick transition on map</button>
@@ -213,9 +224,20 @@ class VacuumManagerRoomEditor extends HTMLElement {
         </div>
         <p id="coverage" role="status" class="muted"></p>
         <p id="surfacestate" class="muted" hidden></p>
+        </div>
         <svg id="map" aria-label="Map showing room shapes, coverage issues, and boundary previews" viewBox="0 0 1 1">
           <image preserveAspectRatio="none"/><g id="footprint" pointer-events="none"/><g id="regions"/><g id="issues"/><g id="surface"/><g id="sketch" pointer-events="none"/>
         </svg>
+        <div id="robot-bottom">
+          <section id="robot-review" aria-labelledby="robot-review-title" hidden>
+            <h2 id="robot-review-title"></h2><p id="robot-review-detail"></p>
+            <div class="tools" id="robot-picks" aria-label="Division choices"></div>
+            <button id="robot-apply" class="primary">Apply division</button>
+          </section>
+          <button id="robot-cancel" hidden>Cancel tool</button>
+          <section id="robot-zone-list" aria-label="Draft zones" hidden><h2>Zones</h2><div class="tools" id="robot-zones"></div></section>
+        </div>
+        <div id="published-bottom" hidden>
         <div id="surfacechoices" class="tools" aria-label="Surface alignment suggestions" hidden></div>
         <section id="change" aria-labelledby="changetitle" hidden>
           <form id="changeform">
@@ -271,9 +293,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <footer><button type="submit" class="primary">Assign in draft</button><button id="closeroom" type="button">Cancel</button></footer>
           </form>
         </dialog>
+        </div>
+        <p><button id="workspace-toggle">Open published layout tools</button></p>
       </main>`;
     this.regions=[];this.issues=[];this.surfaceHints=[];this.newRooms=[];this.undo=[];this.points=[];this._mounted=false;
-    this._bind();this._render();
+    this._robotWorkspace=true;this._bind();this._bindRobot();this._render();
   }
   q(id){return this.shadowRoot.getElementById(id);}
   connectedCallback(){this._mounted=true;this._maybeLoad();}
@@ -285,7 +309,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   set hass(value){
     this._hass=value;this._maybeLoad();
     const state=this._mapState();
-    if(this._mounted&&this._started&&!this._loading&&!this._busy&&this._data&&state&&state!==this._seenMap&&
+    if(!this._robotWorkspace&&this._mounted&&this._started&&!this._loading&&!this._busy&&this._data&&state&&state!==this._seenMap&&
         !this.dirty&&!this.mode&&!this.review&&!this.pending&&!this.q('newroom').open)void this._load();
   }
   _mapState(){return this._hass?.states?.[this._data?.map_entity]?.state;}
@@ -312,7 +336,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('reload').onclick=()=>{
       if(!this._loading&&!this._busy&&(!this.dirty||window.confirm('Discard draft edits and reload the saved layout and map?')))void this._load();
     };
-    this.q('map').onclick=e=>this._mapClick(e);
+    this.q('map').onclick=e=>this._robotWorkspace?this._robotMapClick(e):this._mapClick(e);
+    this.q('map').onpointermove=e=>{
+      if(!this._robotWorkspace||this.mode!=='divide'||!this.points.length||this._busy)return;
+      const p=this._point(e),line=this.q('sketch').querySelector('[data-draw-guide]');
+      if(line)line.setAttribute('points',p?`${tuple(this.points[0])} ${tuple(p)}`:'');
+    };
+    this.q('map').onpointerleave=()=>this.q('sketch').querySelector('[data-draw-guide]')?.setAttribute('points','');
     this.q('closeroom').onclick=()=>this.q('newroom').close();
     this.q('newroom').onclose=()=>{this.areaIntent=null;this._render();};
     this.q('newform').onsubmit=e=>{e.preventDefault();void this._addArea();};
@@ -336,6 +366,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-adopt').onclick=()=>void this._adoptNative();
   }
   async _load(keepDraft=false){
+    if(this._robotWorkspace)return this._loadRobot(keepDraft);
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);return;}
     const retain=keepDraft&&this.dirty;
     const prior={revision:this._data?.layout?.revision||0,signature:this._data?.signature,source:this._source,
@@ -379,11 +410,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
           regions:draftRegions(this.regions),new_rooms:this.newRooms});
         if(gen!==this._generation)return;
       }
-      if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-      this._imageUrl=url;url=null;this._size=size;
-      const image=this.q('map').querySelector('image');
-      image.setAttribute('width',size[0]);image.setAttribute('height',size[1]);image.setAttribute('href',this._imageUrl);
-      this.q('map').setAttribute('viewBox',`0 0 ${size.join(' ')}`);
+      this._installMap(url,size);url=null;
       this._data={...data,source:undefined};
       this._source={identity:source.identity,surfaceId:source.surface_id,outline:source.outline,unresolved:source.unresolved,scan:source.scan,unknown:source.unknown};
       this.regions=view.regions;this.issues=view.issues;this.canPublish=view.can_publish;
@@ -405,6 +432,246 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
     }
     finally{if(url)URL.revokeObjectURL(url);if(gen===this._generation){this._loading=false;this._render();}}
+  }
+  _bindRobot(){
+    this.q('workspace-toggle').onclick=()=>{
+      if(this._busy||this._loading||this.dirty&&!window.confirm('Discard unsaved changes and switch workspaces?'))return;
+      this._robotWorkspace=!this._robotWorkspace;
+      this._source=null;this._data=null;this._size=null;this.regions=[];this.issues=[];this.surfaceHints=[];
+      this.newRooms=[];this.points=[];this.undo=[];this.pending=null;this.mode=null;this.review=false;this.dirty=false;
+      void this._load();
+    };
+    this.q('robot-start').onclick=()=>void this._startRobotDraft();
+    for(const id of ['divide','merge'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
+    this.q('robot-cancel').onclick=()=>this._cancelRobot();
+    this.q('robot-apply').onclick=()=>this._applyRobot();
+    this.q('robot-undo').onclick=()=>{
+      const prior=this.undo.pop();
+      if(prior){Object.assign(this,prior);this._cancelRobot('Undid the last draft change.');}
+    };
+    this.q('robot-save').onclick=()=>void this._saveRobot();
+    this.q('robot-refresh').onclick=()=>void this._loadRobot(true);
+    this.q('robot-reload').onclick=()=>{
+      if(!this.dirty||window.confirm('Discard unsaved changes and reopen the last saved robot-map draft?'))void this._loadRobot();
+    };
+  }
+  _robotRequest(action,extra={}){
+    return this._hass.callWS({type:'vacuum_manager/room_layout/robot_draft',action,...(action!=='get'&&{
+      signature:this._data.signature,footprint:this._source.identity,revision:this._data.revision}),...extra});
+  }
+  async _loadRobot(keep=false){
+    if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
+    if(this._busy||this._loading)return;
+    const retain=keep&&this.dirty, prior=this._data, fp=this._source;
+    this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
+    const gen=this._generation=(this._generation||0)+1;
+    let url;
+    try{
+      const data=await this._robotRequest('get');
+      if(gen!==this._generation)return;
+      if(data.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
+      const source=data.source;
+      if(retain&&(data.signature!==prior?.signature||source.identity!==fp?.identity||data.revision!==prior?.revision)){
+        throw new Error('The map or saved draft changed. Unsaved edits cannot be moved onto it.');
+      }
+      const raw=atob(source.image);
+      url=URL.createObjectURL(new Blob([Uint8Array.from(raw,c=>c.charCodeAt(0))],{type:'image/png'}));
+      const probe=new Image();probe.src=url;await probe.decode();
+      if(gen!==this._generation)return;
+      const size=[probe.naturalWidth,probe.naturalHeight];
+      if(!matchesSize(source.size,size)||!size.every(n=>n>0&&n<=20000))throw new Error('The cached PNG and robot floor grid do not align.');
+      this._installMap(url,size);url=null;
+      this._data={...data,source:undefined,regions:undefined};
+      this._source={identity:source.identity,outline:source.outline,unresolved:source.unresolved,surfaceId:source.surface_id};
+      this.stale=false;this._needsRefresh=false;
+      if(!retain){
+        this.regions=data.regions;this.dirty=false;this.undo=[];
+        this.selected=this.regions[0]?.id;
+      }
+      this.issues=[];this.mode=null;this.points=[];this.pending=null;
+      this._setStatus(source.unresolved?'Some floor cells are unclassified. Wait for a complete cached map, then refresh.':
+        retain?'Unsaved edits kept against the same map and saved revision.':
+        data.stale?'Your saved draft belongs to a different map or footprint. It has not changed. Start a fresh draft or restore the matching map.':
+        data.revision?'Reopened the saved robot-map draft. Select a zone on the map or in the list.':
+        'Select Start from robot map to bring in the robot’s current zones.',Boolean(source.unresolved||data.stale));
+    }catch(err){
+      if(gen===this._generation){
+        this._needsRefresh=true;
+        if(!retain){this._size=null;this._source=null;this.regions=[];this.dirty=false;this.undo=[];this.pending=null;this.mode=null;this.points=[];}
+        this._setStatus(`${err.message||'Unable to load the cached robot map.'}${retain?' Draft kept in this tab. Use Reload saved draft to discard unsaved changes.':''}`,true);
+      }
+    }finally{
+      if(url)URL.revokeObjectURL(url);
+      if(gen===this._generation){this._loading=false;this._render();}
+    }
+  }
+  _installMap(url,size){
+    if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
+    this._imageUrl=url;this._size=size;
+    const image=this.q('map').querySelector('image');
+    image.setAttribute('width',size[0]);image.setAttribute('height',size[1]);image.setAttribute('href',url);
+    this.q('map').setAttribute('viewBox',`0 0 ${size.join(' ')}`);
+  }
+  _robotReady(){return this._editable()&&!this._source?.unresolved;}
+  _rememberRobot(){
+    this.undo.push({regions:this.regions,selected:this.selected,dirty:this.dirty});
+    if(this.undo.length>30)this.undo.shift();
+  }
+  _cancelRobot(status='No draft changes applied.'){
+    this.mode=null;this.points=[];this.pending=null;this._setStatus(status);this._render();
+  }
+  async _startRobotDraft(){
+    if(!this._robotReady()||this.mode||this.pending)return;
+    if((this.regions.length||this._data.revision)&&!window.confirm('Start fresh from the cached robot map? This replaces the editor’s working draft. Your previous saved draft stays until you save again; the published layout stays active.'))return;
+    await this._perform(async()=>{
+      const result=await this._robotRequest('start');
+      return ()=>{
+        this._rememberRobot();this.regions=result.regions;this.selected=this.regions[0]?.id;this.dirty=true;
+        this._cancelRobot('Seeded from the robot map. Select a zone, then Divide or Merge.');
+      };
+    });
+  }
+  _robotTool(kind){
+    if(!this._robotReady()||!this._chosen()||this.mode||this.pending)return;
+    this.mode=kind;this.points=[];
+    this._setStatus(kind==='divide'?'Mark two ends across the selected zone. Extend to its outside edges; it is OK to cross walls or obstacles between the ends.':
+      'Select the second zone on the map or in the list, then review the merge.');
+    this._render();
+  }
+  _robotPick(id){
+    if(this.mode==='merge'){
+      if(id&&id!==this.selected)void this._proposeRobot('merge',{other:id});
+      return;
+    }
+    if(!this.mode&&id&&id!==this.selected){this.selected=id;this._render();}
+  }
+  _robotMapClick(e){
+    if(!this._robotReady()||this.pending)return;
+    const p=this._point(e);if(!p)return;
+    if(this.mode==='divide'){
+      if(!this.points.length){this.points=[p];this._setStatus('Now mark the other end of the dividing line.');this._render();}
+      else void this._proposeRobot('divide',{points:[this.points[0],p].map(v=>[v.x,v.y]),
+        new_id:`zone-${Math.max(...this.regions.map(r=>zoneNumber(r.id)))+1}`,
+        ...(this._source.surfaceId&&{surface_id:this._source.surfaceId})});
+    }else this._robotPick(e.target.dataset?.region);
+  }
+  async _proposeRobot(kind,extra){
+    if(!this._robotReady()||!this._chosen()||this.pending)return;
+    const first=this.selected;
+    await this._perform(async()=>{
+      const result=await this._robotRequest(kind,{first,regions:this.regions,...extra});
+      return ()=>{
+        this.points=[];this.mode=null;
+        this.pending={kind,first,other:extra.other,choices:result.choices,choice:0,separate:result.separate_pieces};
+        this._setStatus(kind==='divide'?'Review the two sides. Nothing changes until you apply a division.':
+          'Review the combined zone. Nothing changes until you apply the merge.');
+      };
+    });
+  }
+  _applyRobot(){
+    if(!this._robotReady()||!this.pending)return;
+    const {first,other,choices,choice}=this.pending;
+    const next=choices[choice].changes;
+    this._rememberRobot();
+    this.regions=[...this.regions.flatMap(r=>r.id===first?next.slice(0,1):r.id===other?[]:[r]),...next.slice(1)];
+    this.selected=first;this.dirty=true;this._cancelRobot('Draft updated. Undo or save when ready.');
+  }
+  async _saveRobot(){
+    if(!this._robotReady()||this.mode||this.pending||!this.dirty||!this.regions.length)return;
+    await this._perform(async()=>{
+      const saved=await this._robotRequest('save',{regions:this.regions});
+      return ()=>{
+        this._data={...this._data,revision:saved.revision};this.regions=saved.regions;this.dirty=false;this.undo=[];
+        this._setStatus(`Draft revision ${saved.revision} saved in Home Assistant. The published layout and robot map are unchanged.`);
+      };
+    });
+  }
+  _robotLabel(zone,index){
+    return zone.id==='robot-unlabeled'?'Unlabeled':String(zoneNumber(zone.id)||index+1);
+  }
+  _renderRobot(){
+    const ready=this._robotReady(), review=this.pending, tools=ready&&!this.mode&&!review;
+    const select=this._chosen();
+    const notice=this.q('robot-summary');
+    notice.textContent=!this._source?'':this.regions.length?
+      `${this.regions.length} zone${this.regions.length===1?'':'s'} · each point of traversable floor is assigned once · ${this.dirty?'unsaved changes':'draft saved'}`:
+      'No active draft. Start with the zones reported by the robot.';
+    this.q('robot-start').disabled=!tools;
+    this.q('robot-divide').disabled=!tools||!select||this.regions.length>=48;
+    this.q('robot-merge').disabled=!tools||!select||this.regions.length<2;
+    for(const id of ['divide','merge'])this.q(`robot-${id}`).setAttribute('aria-pressed',String(this.mode===id));
+    this.q('robot-undo').disabled=!tools||!this.undo.length;
+    this.q('robot-save').disabled=!tools||!this.dirty||!this.regions.length;
+    this.q('robot-refresh').disabled=this._loading||this._busy||Boolean(this.mode||review);
+    this.q('robot-reload').disabled=this._loading||this._busy;
+    this.q('robot-cancel').hidden=!this.mode&&!review;this.q('robot-cancel').disabled=this._busy;
+    this.q('robot-cancel').textContent=review?'Keep current zones':'Cancel tool';
+    this.q('robot-review').hidden=!review;
+    this.q('robot-apply').disabled=!ready||!review;
+    const picks=this.q('robot-picks'), list=this.q('robot-zones');
+    picks.replaceChildren();list.replaceChildren();
+    if(review){
+      this.q('robot-review-title').textContent=review.kind==='divide'?'Review division':'Review merge';
+      this.q('robot-review-detail').textContent=review.kind==='merge'?(review.separate?
+        'One zone will own all the highlighted pieces. No floor will be added between them.':'The shared divider will be removed in the draft.'):
+        review.choices.length>1?'Compare the available lines. The drawn line stays selected unless you choose an alternative.':
+        'The line produces two zones, which may each contain more than one piece of floor.';
+      if(review.choices.length>1)for(const [index,choice] of review.choices.entries()){
+        const button=document.createElement('button');button.type='button';
+        button.textContent={drawn:'Drawn line',surface:'Carpet transition',robot:'Original robot divider'}[choice.id];
+        button.setAttribute('aria-pressed',String(review.choice===index));button.disabled=!ready;
+        button.onclick=()=>{review.choice=index;this._render();this.q('robot-picks').children[index]?.focus();};picks.append(button);
+      }
+      this.q('robot-apply').textContent=review.kind==='divide'?'Apply division':'Apply merge';
+    }
+    for(const [index,zone] of this.regions.entries()){
+      const button=document.createElement('button');button.type='button';button.dataset.zoneId=zone.id;
+      button.textContent=zone.id==='robot-unlabeled'?'Unlabeled at import':`Zone ${this._robotLabel(zone,index)}`;
+      button.setAttribute('aria-pressed',String(zone.id===this.selected));
+      button.disabled=!ready||Boolean(review)||this.mode==='divide'||this.mode==='merge'&&zone.id===this.selected;
+      button.onclick=()=>{this._robotPick(zone.id);this.q('robot-zones').children[index]?.focus();};list.append(button);
+    }
+    this.q('robot-zone-list').hidden=!this.regions.length;
+    this.q('map').toggleAttribute('hidden',!this._size);
+    this.q('map').dataset.drawing=String(this.mode==='divide');
+    this._drawRobot();
+  }
+  _drawRobot(){
+    const floor=this.q('footprint'), rooms=this.q('regions'), sketch=this.q('sketch');
+    for(const layer of [floor,rooms,sketch,this.q('issues'),this.q('surface')])layer.replaceChildren();
+    if(!this._size||!this._source)return;
+    const rim=this._path(this._source.outline,'#42bdab',0,false);
+    rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
+    const pending=this.pending, choice=pending?.choices[pending.choice];
+    for(const [i,r] of this.regions.entries()){
+      if(pending&&(r.id===pending.first||r.id===pending.other))continue;
+      const selected=r.id===this.selected,el=this._path(r.polygons,COLORS[i%COLORS.length],pending?'.20':selected?'.56':'.35',selected);
+      el.dataset.region=r.id;rooms.append(el);
+      this._label(r.polygons,this._robotLabel(r,i),rooms,.04);
+    }
+    if(choice){
+      const first=this.regions.findIndex(r=>r.id===pending.first);
+      for(const [i,r] of choice.changes.entries()){
+        rooms.append(this._path(r.polygons,COLORS[(first+i)%COLORS.length],'.64',i===0));
+        this._label(r.polygons,choice.changes.length===2?(i?'B':'A'):'Merged',rooms,.04);
+      }
+      for(const item of pending.choices){
+        if(item===choice)continue;
+        const color=item.id==='robot'?'#ff79da':item.id==='surface'?SURFACE_COLOR:'#fff';
+        for(const line of item.lines)sketch.append(this._surfaceLine(line,color,2,true));
+      }
+      for(const line of choice.lines){
+        const color=choice.id==='robot'?'#ff79da':choice.id==='surface'?SURFACE_COLOR:'#fff';
+        sketch.append(this._surfaceLine(line,'#202020',6,false),this._surfaceLine(line,color,3,false));
+      }
+    }
+    if(this.mode==='divide'&&this.points.length){
+      const guide=this._surfaceLine([],'white',2,true);guide.setAttribute('data-draw-guide','');sketch.append(guide);
+    }
+    for(const p of this.points){
+      const dot=svg('circle');dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);
+      dot.setAttribute('r',Math.min(...this._size)*.009);dot.setAttribute('fill','#fff');dot.setAttribute('stroke','#173741');sketch.append(dot);
+    }
   }
   _snapshot(){
     this.undo.push({regions:this.regions,issues:this.issues,newRooms:this.newRooms,selected:this.selected,
@@ -988,6 +1255,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
     row.append(button,this._picker(item,isIssue));return row;
   }
   _render(){
+    if(this._robotWorkspace!==undefined){
+      for(const id of ['robot-top','robot-bottom'])this.q(id).hidden=!this._robotWorkspace;
+      for(const id of ['published-top','published-bottom'])this.q(id).hidden=this._robotWorkspace;
+      this.q('workspace-toggle').disabled=this._busy||this._loading;
+      this.q('workspace-toggle').textContent=this._robotWorkspace?'Open published layout tools':'Back to robot-map draft';
+      this.q('workspace-help').textContent=this._robotWorkspace?
+        'Edit a separate draft from the cached Roborock map. Saving here does not change Home Assistant Areas, the published layout, cleaning, or the robot map.':
+        'Published layout tools work separately from the robot-map draft. Changes here do not carry into that draft.';
+      if(this._robotWorkspace){this._renderRobot();return;}
+    }
     const blocked=!this._editable(),editBlocked=blocked||Boolean(this.mode||this.review||this.pending);
     const active=this._activeRooms(),chosen=this._chosen(),issue=this._issue();
     this.q('change').hidden=!this.pending;
