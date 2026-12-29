@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.19 / build ec6af5b9985e58f05a8c
+// Vacuum Manager Room Editor 0.3.20 / build 42e2e9988accef6c2f2e
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'ec6af5b9985e58f05a8c';
+const ROOM_BUILD = '42e2e9988accef6c2f2e';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -278,6 +278,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
           </div>
           <p id="native-lan-status" class="muted" role="status"></p>
           <p id="native-lan-rpc-status" class="muted" role="status"></p>
+          <div class="tools"><button type="button" id="native-divide-test" aria-describedby="native-divide-result">Run one-time live Divide test</button></div>
+          <p id="native-divide-result" role="status"></p>
           <div id="native-report" hidden>
             <p id="native-summary" role="status"></p>
             <h3>Published Area names and robot segments</h3><ul id="native-areas"></ul>
@@ -314,7 +316,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
@@ -323,6 +325,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-check').onclick=()=>void this._checkNative();
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
+    this.q('native-divide-test').onclick=()=>void this._testNativeDivide();
     this.q('native-show-line').onclick=()=>{
       if(!this._canShowNativeLine())return;
       this._nativeTrial=null;
@@ -377,7 +380,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
-    this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
+    this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -683,9 +686,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     await this._perform(async()=>{
       const result=await this._robotRequest('publish',{published_revision:this._data.published_revision});
       return ()=>{
-        this._data={...this._data,published:true,published_revision:result.published_revision};
+        this._data={...this._data,published:true,published_revision:result.published_revision,native_divide_test:result.native_divide_test};
         this._catalog={areas:result.areas,floors:result.floors};
-        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;
+        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
         this._setStatus(`Layout ${result.published_revision} published in Home Assistant. The robot map is unchanged.${
           result.native_sync==='unconfirmed'?' A previous native write remains unconfirmed; check the map before using Space Cleaning.':''}`,
           result.native_sync==='unconfirmed');
@@ -809,6 +812,50 @@ class VacuumManagerRoomEditor extends HTMLElement {
       result?'No verified LAN-test result.':'Sends one read-only get_status request over the existing LAN connection.';
     this.q('native-lan-rpc-status').textContent=message+(result?.send_attempts===1?
       ' No retry or MQTT fallback. Divide was not sent.':'');
+  }
+  _canTestNativeDivide(){
+    const lan=this._lanRpc,report=this._nativeReport;
+    return Boolean(this._canCheckNative()&&this._data?.published&&!this.dirty&&
+      !this._divideTest&&!this._data.native_divide_test&&!report?.native_divide_test&&
+      report?.revision===this._data.published_revision&&report?.divide_test_stamp&&
+      report.split_dry_run?.status==='ready'&&lan?.state==='matched'&&lan.send_attempts===1&&
+      Number.isInteger(lan.reply_id)&&lan.reply_id===lan.request_id);
+  }
+  async _testNativeDivide(){
+    if(!this._canTestNativeDivide())return;
+    const report=this._nativeReport,dry=report.split_dry_run;
+    if(!window.confirm(`Send ONE real Divide to the docked Roborock? This changes its native map.\n\n`+
+      `Map flag ${dry.map_flag}, V1 index ${dry.map_index}, layout ${dry.published_revision}, segment ${dry.segment}\n`+
+      `${dry.endpoints_mm.map(point=>`(${point.join(', ')})`).join(' → ')} mm\n\n`+
+      'Keep the vacuum docked and do not switch maps, run cleaning, or edit rooms from another app. No automatic retry.'))return;
+    const running={state:'running'};
+    this._divideTest=running;
+    const gen=this._generation;
+    await this._perform(async()=>{
+      const result=await this._robotRequest('native_divide_test',{build_id:ROOM_BUILD,
+        published_revision:dry.published_revision,divide_test_stamp:report.divide_test_stamp,confirmation:'SEND ONE DIVIDE'});
+      return ()=>{this._divideTest=result;this._nativeReport=null;this._showNativeLine=false;};
+    });
+    if(gen===this._generation&&this._divideTest===running){this._divideTest={state:'no_result'};this._render();}
+  }
+  _renderDivideTest(){
+    this.q('native-divide-test').disabled=!this._canTestNativeDivide();
+    const result=this._divideTest||this._data?.native_divide_test||this._nativeReport?.native_divide_test;
+    let text='Dock the vacuum, run Test LAN RPC and Check native sync, and review the exact Divide. This test can send once per installation.';
+    if(result?.state==='running')text='Revalidating the map, testing one Divide, and reading the native map back. Keep the vacuum docked.';
+    else if(result?.state==='pending'||result?.state==='no_result')text='No completed receipt is available. Reload the editor and inspect the native map; do not resend.';
+    else if(result?.status==='not_sent')text='The Divide was not sent. Reload and recheck the map and LAN session.';
+    else if(result?.state==='complete'){
+      const readback=result.readback;
+      const replies={accepted:'terminal OK',refused:'terminal refusal',unknown:'no recognized terminal reply'};
+      const maps={unchanged:'fresh map unchanged',unexpected:'unexpected native boundary or segment change',
+        map_changed:'map identity or footprint changed',unavailable:'fresh map could not be verified'};
+      const map=readback.state==='verified'?`intended split verified on the robot as segments ${readback.segments.join(' and ')} (${readback.cells_compared} floor cells checked)`:
+        maps[readback.state]||'map outcome unknown';
+      text=`One LAN Divide send attempt (RPC ID ${result.request_id}); ${result.retry_ack_seen?'retry acknowledgment seen; ':''}`+
+        `${replies[result.status]||result.status}${result.error_code?` (${result.error_code})`:''}. Read-back: ${map}. No resend or MQTT write fallback.`;
+    }
+    this.q('native-divide-result').textContent=text;
   }
   _canInspectNativeGeometry(){
     return Boolean(this._nativeReport&&this._data?.published&&!this.dirty&&this._canCheckNative());
@@ -990,6 +1037,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-check').disabled=!this._canCheckNative();
     this.q('native-lan-check').disabled=!this._canCheckNative();
     this._renderLanRpc();
+    this._renderDivideTest();
     const lanMessages={
       connected:'Home Assistant reports a direct LAN session to this vacuum.',
       not_connected:'Home Assistant does not currently report a direct LAN session to this vacuum.',
@@ -1010,7 +1058,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const candidate=report.first_edit?.candidate?' A first edit was found independently of the full simulation.':'';
     this.q('native-summary').textContent=`Published layout ${report.revision}: ${report.robot_count} robot segments / `+
       `${report.target_count} published Spaces. ${descriptions[report.status]||''}${candidate} `+
-      'This build checks only; it does not send robot or server edits.'+
+      'This check does not send robot or server edits.'+
       (report.prior_write_unconfirmed?' A prior robot write is still marked unconfirmed.':'');
     const areas=this.q('native-areas');areas.replaceChildren();
     for(const {area_name,segments,current_name} of report.area_matches){
