@@ -146,8 +146,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <div class="tools">
             <button type="button" id="native-check">Check native sync</button>
             <button type="button" id="native-lan-check">Check LAN session</button>
+            <button type="button" id="native-lan-rpc" aria-describedby="native-lan-rpc-status">Test LAN RPC</button>
           </div>
           <p id="native-lan-status" class="muted" role="status"></p>
+          <p id="native-lan-rpc-status" class="muted" role="status"></p>
           <div id="native-report" hidden>
             <p id="native-summary" role="status"></p>
             <h3>Published Area names and robot segments</h3><ul id="native-areas"></ul>
@@ -184,7 +186,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
@@ -192,6 +194,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _bindRobot(){
     this.q('native-check').onclick=()=>void this._checkNative();
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
+    this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
     this.q('native-show-line').onclick=()=>{
       if(!this._canShowNativeLine())return;
       this._nativeTrial=null;
@@ -246,7 +249,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
-    this.review=false;this._nativeReport=null;this._lanSession=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
+    this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -554,7 +557,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       return ()=>{
         this._data={...this._data,published:true,published_revision:result.published_revision};
         this._catalog={areas:result.areas,floors:result.floors};
-        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;this._lanSession=null;
+        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;
         this._setStatus(`Layout ${result.published_revision} published in Home Assistant. The robot map is unchanged.${
           result.native_sync==='unconfirmed'?' A previous native write remains unconfirmed; check the map before using Space Cleaning.':''}`,
           result.native_sync==='unconfirmed');
@@ -644,6 +647,40 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(result.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
       return ()=>{this._lanSession=result.state;};
     });
+  }
+  async _testLanRpc(){
+    if(!this._canCheckNative())return;
+    const running={state:'running'};
+    this._lanRpc=running;
+    await this._perform(async()=>{
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/lan_rpc',build_id:ROOM_BUILD});
+      if(result.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
+      return ()=>{this._lanRpc=result;};
+    });
+    if(this._lanRpc===running){this._lanRpc={state:'no_result'};this._render();}
+  }
+  _renderLanRpc(){
+    this.q('native-lan-rpc').disabled=!this._canCheckNative();
+    const result=this._lanRpc;
+    const messages={
+      running:'Testing one read-only get_status request over LAN…',
+      not_connected:'No direct LAN connection was available. No request was sent.',
+      unsupported:'The installed Roborock version or channel is unsupported. No request was sent.',
+      busy:'Another LAN test is running. This click did not send a request.',
+      not_sent:'The probe stopped before sending a request.',
+      disconnected:'The direct LAN connection closed or changed after one send attempt.',
+      invalid_reply:'A matching LAN reply arrived, but it did not contain valid status.',
+      timeout:'No matching LAN status came back before the timeout.',
+      send_failed:'The LAN send attempt failed. Delivery was not confirmed.',
+      no_result:'No LAN-test result is available.'
+    };
+    const matched=result?.state==='matched'&&result.send_attempts===1&&
+      Number.isInteger(result.request_id)&&result.request_id>0&&result.request_id===result.reply_id;
+    const message=matched?`LAN RPC passed: one get_status request, matching status reply (ID ${result.request_id}).`:
+      result&&Object.hasOwn(messages,result.state)?messages[result.state]:
+      result?'No verified LAN-test result.':'Sends one read-only get_status request over the existing LAN connection.';
+    this.q('native-lan-rpc-status').textContent=message+(result?.send_attempts===1?
+      ' No retry or MQTT fallback. Divide was not sent.':'');
   }
   _canInspectNativeGeometry(){
     return Boolean(this._nativeReport&&this._data?.published&&!this.dirty&&this._canCheckNative());
@@ -824,6 +861,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-sync').hidden=!this._data?.published_revision;
     this.q('native-check').disabled=!this._canCheckNative();
     this.q('native-lan-check').disabled=!this._canCheckNative();
+    this._renderLanRpc();
     const lanMessages={
       connected:'Home Assistant reports a direct LAN session to this vacuum.',
       not_connected:'Home Assistant does not currently report a direct LAN session to this vacuum.',
@@ -832,7 +870,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const lan=this.q('native-lan-status');
     lan.textContent=this._lanSession?
       `${Object.hasOwn(lanMessages,this._lanSession)?lanMessages[this._lanSession]:lanMessages.unavailable} `+
-      'No robot command was sent. RPC replies and Divide acceptance were not tested.':
+      'This check did not send a robot command or verify RPC replies or Divide acceptance.':
       'Check Home Assistant’s existing LAN session without sending a robot command.';
     const report=this._nativeReport;
     this.q('native-report').hidden=!report;

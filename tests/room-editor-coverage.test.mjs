@@ -415,8 +415,8 @@ test('LAN check sends only a passive bound-device request and does not touch dra
   };
   await e._checkLanSession();
   assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),{type:'vacuum_manager/room_layout/lan_session'});
-  assert.match(e.q('native-lan-status').textContent,/reports a direct LAN session.*No robot command was sent/);
-  assert.match(e.q('native-lan-status').textContent,/RPC replies and Divide acceptance were not tested/);
+  assert.match(e.q('native-lan-status').textContent,/reports a direct LAN session.*This check did not send a robot command/);
+  assert.match(e.q('native-lan-status').textContent,/or verify RPC replies or Divide acceptance/);
   assert.equal(e._data,old);
   assert.equal(e.regions,regions);
   assert.equal(e.q('native-report').hidden,true);
@@ -427,7 +427,7 @@ test('LAN check sends only a passive bound-device request and does not touch dra
   await e._checkLanSession();
   assert.match(e.q('native-lan-status').textContent,/could not read the direct LAN session state/);
   await e._loadRobot();
-  assert.doesNotMatch(e.q('native-lan-status').textContent,/No robot command was sent/);
+  assert.doesNotMatch(e.q('native-lan-status').textContent,/This check did not send a robot command/);
 });
 
 test('LAN check clears earlier evidence on version mismatch and never dispatches for a non-admin',async()=>{
@@ -442,4 +442,50 @@ test('LAN check clears earlier evidence on version mismatch and never dispatches
   e._hass.user.is_admin=false;
   await e._checkLanSession();
   assert.equal(calls,1);
+});
+
+test('Test LAN RPC is explicit, blocks duplicate clicks, and preserves the Divide dry run',async()=>{
+  const {e,calls}=draftEditor();
+  await e._loadRobot();
+  assert.equal(calls.filter(msg=>msg.type==='vacuum_manager/room_layout/lan_rpc').length,0);
+  const current=e._data, regions=e.regions;
+  const preview={revision:9, status:'blocked', area_matches:[], steps:[], current_segments:[]};
+  e._nativeReport=preview;
+  // This test isolates the LAN rendering and verifies the report reference is untouched.
+  e._renderNative=()=>e._renderLanRpc();
+  let finish;
+  e._hass.callWS=msg=>{calls.push(msg);return new Promise(resolve=>{finish=resolve;});};
+  const waiting=e._testLanRpc();
+  assert.equal(e.q('native-lan-rpc').disabled,true);
+  assert.match(e.q('native-lan-rpc-status').textContent,/Testing one read-only/);
+  await e._testLanRpc();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(msg=>msg.type==='vacuum_manager/room_layout/lan_rpc'))),[
+    {type:'vacuum_manager/room_layout/lan_rpc',build_id:e.testBuild}
+  ]);
+  finish({build_id:e.testBuild,state:'matched',send_attempts:1,request_id:50,reply_id:50});
+  await waiting;
+  assert.match(e.q('native-lan-rpc-status').textContent,/passed.*matching status reply \(ID 50\).*No retry or MQTT fallback.*Divide was not sent/);
+  assert.equal(e._data,current);
+  assert.equal(e.regions,regions);
+  assert.equal(e._nativeReport,preview);
+});
+
+test('LAN RPC never shows a pass from bad evidence or dispatches for a non-admin',async()=>{
+  const {e}=draftEditor();
+  await e._loadRobot();
+  let calls=0, result;
+  e._hass.callWS=async()=>{calls++;return result;};
+  for(const bad of [{state:'matched',send_attempts:1,request_id:50,reply_id:51},
+                    {state:'matched',send_attempts:0,request_id:50,reply_id:50},
+                    {state:'timeout',send_attempts:1,request_id:50,reply_id:null}]){
+    result={build_id:e.testBuild,...bad};
+    await e._testLanRpc();
+    assert.doesNotMatch(e.q('native-lan-rpc-status').textContent,/passed/);
+  }
+  result={build_id:'old',state:'matched',send_attempts:1,request_id:50,reply_id:50};
+  await e._testLanRpc();
+  assert.match(e.q('status').textContent,/builds do not match/);
+  e._hass.user.is_admin=false;
+  await e._testLanRpc();
+  assert.equal(calls,4);
 });
