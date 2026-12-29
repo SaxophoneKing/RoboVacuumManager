@@ -328,12 +328,12 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['area_id'] for r in self.published.old['regions']], ['kitchen','kitchen'])
         self.assertFalse(self.creations)
 
-    def test_setup_registers_only_native_seeded_room_workflow(self):
+    def test_setup_registers_native_seeded_room_workflow_and_passive_lan_check(self):
         registered = []
         with patch.object(api, 'Store', lambda *args: Store(None)), patch.object(
                 api.websocket_api, 'async_register_command', lambda _, handler: registered.append(handler), create=True):
             api.setup_room_api(self.hass)
-        self.assertEqual(registered, [api.robot_room_draft])
+        self.assertEqual(registered, [api.robot_room_draft, api.check_lan_session])
 
     async def _publish_for_preflight(self, *, merge=False):
         from test_space_cleaning import api as space_api
