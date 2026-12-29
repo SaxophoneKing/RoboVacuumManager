@@ -14,7 +14,10 @@ const FIRST_EDIT_CHECKS = {
   joined_touches_other_floor:'The joined stroke crosses a component that is not shared by both intended Spaces',
   joined_rounding_changes_components:'Rounding changes which connected floor components the joined stroke crosses',
   seam_extraction_failed:'The geometry engine could not extract a divider from the published boundaries',
-  finite_piece_count:'The finite stroke did not produce exactly two floor pieces',
+  finite_piece_count:'The finite stroke did not separate the connected floor',
+  ambiguous_floor_side:'A resulting floor piece could not be grouped unambiguously on one side of the finite stroke',
+  joined_sides_conflict:'The crossed components disagree about which Space belongs on each side',
+  stroke_crosses_outside_segment:'The stroke crosses floor outside the selected native segment',
   detached_floor:'This merge would involve disconnected floor pieces and was not modeled',
   detached_owner_unresolved:'A detached piece could not be assigned to one output from published ownership alone',
   stroke_touches_detached:'The finite stroke also touches detached floor; that piece is not verified',
@@ -47,6 +50,9 @@ const FIRST_EDIT_CHECKS = {
 const STROKE_STEPS = {
   joined_components:'checking which connected floor components the joined stroke crosses',
   joined_coverage:'verifying full floor coverage after joining the checked sides',
+  published_side_grouping:'grouping the cut floor pieces by side',
+  rounded_side_grouping:'grouping the floor pieces by side after rounding',
+  scope_boundary:'checking that the stroke stays within the selected segment',
   published_split:'splitting the connected floor with the published stroke',
   published_ownership:'checking published Space ownership',
   published_coverage:'checking published floor coverage',
@@ -631,11 +637,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const pieces=trial.piece_count==null?'piece count unavailable':`${trial.piece_count} piece(s) ${component}`;
     const prior=trial.piece_count==null&&trial.published_piece_count!=null?
       ` (published stroke produced ${trial.published_piece_count})`:'';
+    const groups=trial.published_side_piece_counts?.map((count,i)=>
+      `${trial.published_space_groups?.[i]?.join(' + ')||`Zone ${i+1}`}: ${count} floor piece(s)`);
+    const grouped=groups?` Published grouping: two zones (${groups.join(' / ')}).`:'';
     const step=STROKE_STEPS[trial.error_step];
     const stage=trial.stage==='rounded'?'rounded':'published';
     const caption=trial.joined?`Joined ${stage}`:stage[0].toUpperCase()+stage.slice(1);
     return `${caption} stroke: A ${pos(a)} → B ${pos(b)} (map pixels). `+
-      `${spans}, ${pieces}${prior}. `+
+      `${spans}, ${pieces}${prior}.${grouped} `+
       (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
       (step?` Step: ${step}.`:'')+
       (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'');

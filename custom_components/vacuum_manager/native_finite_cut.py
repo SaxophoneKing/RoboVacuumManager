@@ -3,7 +3,7 @@ from itertools import combinations
 from math import ceil, floor, hypot
 
 import numpy as np
-from shapely import contains_xy, intersection, intersects_xy, set_precision, union_all
+from shapely import contains_xy, get_coordinates, intersection, intersects_xy, set_precision, union_all
 from shapely.errors import ShapelyError
 from shapely.geometry import LineString, MultiLineString
 from shapely.ops import linemerge, split
@@ -92,6 +92,38 @@ def _published_groups(pieces, owners):
     return groups if all(groups) else None
 
 
+def _group_cut_pieces(pieces, stroke, *, require_sides=False):
+    """Group whole pieces into two outputs; the finite stroke already did the cut."""
+    if len(pieces) < 2:
+        return None
+    if len(pieces) == 2 and not require_sides:
+        # A short valid cut can leave a connected piece that wraps around the
+        # line's extension. The two actual outputs already define the groups.
+        return pieces, [1, 1]
+    (x, y), (a, b) = stroke.coords
+    length = hypot(a-x, b-y)
+    dx, dy = (a-x)/length, (b-y)/length
+    bands = None
+    groups = [[], []]
+    for piece in pieces:
+        coords = get_coordinates(piece)
+        side = dx*(coords[:,1]-y) - dy*(coords[:,0]-x)
+        positive, negative = bool(np.any(side > 4*GRID)), bool(np.any(side < -4*GRID))
+        if positive and negative:
+            # If the piece wraps around a finite endpoint, look only at its
+            # side along the tested stroke. Exclude a narrow numerical fringe.
+            if bands is None:
+                bands = [stroke.buffer(sign*32*GRID, single_sided=True).difference(
+                         stroke.buffer(sign*8*GRID, single_sided=True)) for sign in (1, -1)]
+            positive, negative = (intersection(piece, band, grid_size=GRID).area > 0 for band in bands)
+        if positive == negative:
+            return None
+        groups[0 if positive else 1].append(piece)
+    if not all(groups):
+        return None
+    return [_union(group) for group in groups], list(map(len, groups))
+
+
 def _nudge(stroke):
     """Numerical tolerance at the endpoints only, not extension across the floor."""
     (x, y), (a, b) = stroke.coords
@@ -139,6 +171,8 @@ def start_stroke_trace(stroke):
 
 
 def _crossed_floor(core, stroke):
+    if core.is_empty:
+        return MultiLineString()
     lines = list(_lines(stroke.intersection(core)))
     return MultiLineString(lines).difference(core.boundary) if lines else MultiLineString()
 
@@ -155,7 +189,7 @@ def _clip_crossings(core, stroke, trace):
         trace.update(crossings=[], span_count=None, crossings_unavailable=True)
 
 
-def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
+def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False):
     """Return the exact divide or a trace with the stage that stopped it."""
     if trace is None:
         trace = start_stroke_trace(stroke)
@@ -169,31 +203,49 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
     try:
         desired = list(split(core, _nudge(stroke)).geoms)
         trace['piece_count'] = len(desired)
-        if len(desired) != 2:
+        if len(desired) < 2:
             return reject('finite_piece_count')
+        operation = 'published_side_grouping'
+        sides = _group_cut_pieces(desired, stroke, require_sides=require_sides)
+        if sides is None:
+            return reject('ambiguous_floor_side')
+        desired, published_counts = sides
         operation = 'published_ownership'
         groups = _published_groups(desired, owners)
         if groups is None:
             return reject('crosses_area')
         operation = 'published_coverage'
+        left, right = (set_precision(piece, GRID) for piece in desired)
+        if not left.relate_pattern(right, 'F********') or not _same_floor(core, _union(desired)):
+            return reject('incomplete_target')
         if any(not _same_floor(piece, _union([owners[k] for k in group]))
                for piece, group in zip(desired, groups, strict=True)):
             return reject('crosses_area')
+        trace.update(published_groups=groups, published_side_piece_counts=published_counts)
         operation = 'round_endpoints'
         rounded = _rounded_stroke(stroke, frame)
         if rounded is None:
             return reject('invalid_coordinates')
         trace.update(stage='rounded', endpoints=[{'x': x, 'y': y} for x, y in rounded.coords],
-                     published_piece_count=len(desired), piece_count=None)
+                     published_piece_count=trace['piece_count'], piece_count=None)
         _clip_crossings(core, rounded, trace)
         operation = 'rounded_split'
         actual = list(split(core, _nudge(rounded)).geoms)
         trace['piece_count'] = len(actual)
-        if len(actual) != 2:
+        if len(actual) < 2:
             return reject('rounding_changes_cut')
+        operation = 'rounded_side_grouping'
+        sides = _group_cut_pieces(actual, rounded, require_sides=require_sides)
+        if sides is None:
+            return reject('rounding_changes_cut')
+        actual, rounded_counts = sides
         operation = 'rounded_comparison'
-        if not any(_same_floor(desired[i], actual[0]) and _same_floor(desired[1-i], actual[1]) for i in range(2)):
+        permutations = range(1) if require_sides else range(2)
+        match = next((i for i in permutations if _same_floor(desired[i], actual[0]) and
+                      _same_floor(desired[1-i], actual[1])), None)
+        if match is None:
             return reject('rounding_moves_boundary')
+        trace['side_piece_counts'] = [rounded_counts[match], rounded_counts[1-match]]
         operation = 'floor_grid'
         reason, cell = _grid_check(core, desired, (stroke, rounded), frame, budget)
         if reason:
@@ -238,25 +290,38 @@ def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, 
         if any(set(owners[i]) != set(owner_keys) for i in checked):
             return reject('joined_touches_other_floor')
         sides = {key: [] for key in owner_keys}
+        total = {key: 0 for key in owner_keys}
+        published_total = total.copy()
+        orientation = None
         for n, i in enumerate(checked, 1):
-            outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget)
+            outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget, require_sides=True)
             if outcome is None:
                 trace.update({k: subtrace[k] for k in ('stage','endpoints','piece_count','reason','cell')})
-                for key in ('error_step','published_piece_count'):
+                for key in ('error_step','published_piece_count','published_groups','published_side_piece_counts'):
                     if key in subtrace:
                         trace[key] = subtrace[key]
                 trace['failed_component'] = n
                 _clip_crossings(touched, rounded if trace['stage'] == 'rounded' else stroke, trace)
                 return None
             pieces, groups, _ = outcome
-            for piece, (key,) in zip(pieces, groups, strict=True):
+            keys = [side[0] for side in groups]
+            if orientation is not None and keys != orientation:
+                trace['failed_component'] = n
+                return reject('joined_sides_conflict')
+            orientation = keys
+            for ix, (piece, key) in enumerate(zip(pieces, keys, strict=True)):
                 sides[key].append(piece)
+                total[key] += subtrace['side_piece_counts'][ix]
+                published_total[key] += subtrace['published_side_piece_counts'][ix]
         operation = 'joined_coverage'
         pieces = [_union(sides[key]) for key in owner_keys]
         if not _same_floor(touched, _union(pieces)):
             return reject('incomplete_target')
         trace.update(stage='rounded', endpoints=[{'x': x, 'y': y} for x,y in rounded.coords],
-                     piece_count=2*len(checked), published_piece_count=2*len(checked))
+                     piece_count=sum(total.values()), published_piece_count=sum(published_total.values()),
+                     published_groups=[[key] for key in owner_keys],
+                     published_side_piece_counts=[published_total[key] for key in owner_keys],
+                     side_piece_counts=[total[key] for key in owner_keys])
         _clip_crossings(touched, rounded, trace)
         return pieces, [[key] for key in owner_keys], rounded, checked
     except ShapelyError:

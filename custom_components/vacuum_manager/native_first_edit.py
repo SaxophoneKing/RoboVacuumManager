@@ -196,18 +196,17 @@ def first_edit_review(target, native, fp, names):
                     rejected(trace['reason'], trace['cell'])
                     continue
                 pieces, groups, rounded = result
-                if joined:
-                    try:
-                        if outside is None:
-                            outside = difference(fp.shape, shape, grid_size=GRID)
-                        if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
-                            trace['reason'] = 'joined_crosses_outside_segment'
-                            rejected(trace['reason'])
-                            continue
-                    except ShapelyError:
-                        trace.update(reason='geometry_check_failed', error_step='joined_components')
+                try:
+                    if outside is None:
+                        outside = difference(fp.shape, shape, grid_size=GRID)
+                    if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
+                        trace['reason'] = 'joined_crosses_outside_segment' if joined else 'stroke_crosses_outside_segment'
                         rejected(trace['reason'])
                         continue
+                except ShapelyError:
+                    trace.update(reason='geometry_check_failed', error_step='scope_boundary')
+                    rejected(trace['reason'])
+                    continue
                 projected = project_split(shape, pieces, groups, rounded, detached, core.area, trace, rejected)
                 if projected and (best is None or projected[0].rank > best[0].rank):
                     best = projected
@@ -285,13 +284,18 @@ def first_edit_review(target, native, fp, names):
         if len(owners[seg]) < 2 and joins:
             record(seg, 'no_adjacent_unmatched')
 
+    def display_trace(trace):
+        return {**{key: value for key, value in trace.items() if key != 'published_groups'},
+                **({'published_space_groups': [[names[k] for k in side] for side in trace['published_groups']]}
+                   if 'published_groups' in trace else {})}
+
     def row(seg, shape, parts):
         reasons = [{'reason': r, 'count': n, 'cell': cells[seg].get(r)} for r, n in checks[seg].most_common()]
         return {'segment': seg, 'protected': seg in protected, 'components': sum(1 for _ in _polygons(shape)),
                 'overlaps': [{'name': names[k], 'segment_percent': round(100 * parts[k].area / shape.area, 2),
                               'space_percent': round(100 * parts[k].area / target[k].area, 2)}
                              for k in sorted(parts, key=lambda k: (-parts[k].area, names[k].casefold(), k))],
-                'checks': reasons, 'attempts': attempts.get(seg, [])}
+                'checks': reasons, 'attempts': [display_trace(t) for t in attempts.get(seg, [])]}
 
     rows = [row(seg, shape, owners[seg]) for seg, shape in native.items()]
     unlabeled = _join(list(_polygons(difference(fp.shape, union_all(list(native.values()), grid_size=GRID), grid_size=GRID))))
@@ -299,4 +303,6 @@ def first_edit_review(target, native, fp, names):
         checks[None], cells[None] = Counter({'unsegmented': 1}), {}
         rows.append(row(None, unlabeled, overlaps(unlabeled)))
     first = max(candidates, key=lambda item: item[:4])[4] if candidates else None
+    if first and 'trace' in first:
+        first['trace'] = display_trace(first['trace'])
     return {'segments': rows, 'candidate': first, 'limited': budget['limited']}

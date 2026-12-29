@@ -299,7 +299,7 @@ test('rejected finite stroke can be inspected without writes or a valid candidat
   assert.equal(drawn.filter(el=>el.tag==='circle').length,2);
   assert.ok(drawn.some(el=>el.attributes.stroke==='#ffcc40'));
   assert.match(e.q('native-overlay-notice').textContent,/1 piece\(s\) from the checked component/);
-  assert.match(e.q('native-overlay-notice').textContent,/did not produce exactly two/);
+  assert.match(e.q('native-overlay-notice').textContent,/did not separate the connected floor/);
   assert.equal(calls.length,0);
   e.dirty=true;e._drawRobot();
   assert.equal(e.q('native-overlay-notice').hidden,true);
@@ -334,4 +334,14 @@ test('joined preview identifies floor components separately from the two modeled
   assert.match(e._trialSummary(trace),/Joined rounded stroke.*6 piece\(s\) across 3 checked components/);
   assert.match(e.q('native-first').textContent,/One stroke across 3 connected floor components; two projected Space groups/);
   assert.match(e.q('native-first').textContent,/2 detached piece\(s\) kept whole/);
+});
+
+test('four floor pieces are reported as two published zones even if rounding fails',()=>{
+  const {e}=draftEditor();
+  const trace={joined:true,stage:'rounded',endpoints:[{x:1,y:2},{x:9,y:2}],span_count:3,piece_count:4,
+    published_space_groups:[['Kitchen'],['Dining room']],published_side_piece_counts:[3,1],reason:'rounding_moves_boundary'};
+  const text=e._trialSummary(trace);
+  assert.match(text,/4 piece\(s\) from the checked component/);
+  assert.match(text,/Published grouping: two zones \(Kitchen: 3 floor piece\(s\) \/ Dining room: 1 floor piece\(s\)\)/);
+  assert.match(text,/rounded line moves the published boundary/);
 });
