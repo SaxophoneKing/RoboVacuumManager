@@ -291,3 +291,56 @@ class FirstEditTests(unittest.TestCase):
         self.assertTrue(report['segments'][0]['protected'])
         trace = next(t for t in report['segments'][1]['attempts'] if t.get('joined'))
         self.assertEqual(trace['reason'], 'joined_crosses_outside_segment')
+
+    def test_one_component_can_produce_four_pieces_in_two_zones_without_touching_confirmed_floor(self):
+        trunk = box(0,0,40,8)
+        core = unary_union([trunk, box(0,0,8,24), box(16,0,24,24), box(32,0,40,24)])
+        islands = box(0,30,4,34).union(box(32,30,40,34))
+        protected = box(48,0,56,16)
+        areas = {'kitchen':core.intersection(box(0,16,40,24)).union(islands),
+                 'dining':core.intersection(box(0,0,40,16)), 'bedroom':protected}
+        native = {1:protected, 3:core.union(islands)}
+        before = {key: shape.wkb for key, shape in native.items()}
+        result = review.first_edit_review(*fixture(areas, native))
+        self.assertTrue(result['segments'][0]['protected'])
+        self.assertEqual(result['segments'][0]['attempts'], [])
+        self.assertEqual({key: shape.wkb for key, shape in native.items()}, before)
+        candidate = result['candidate']
+        self.assertEqual(candidate['segments'], [3])
+        self.assertCountEqual(candidate['completed'], ['Kitchen','Dining'])
+        self.assertEqual((candidate['detached_kept'], candidate['detached_unresolved']), (2,0))
+        trace = candidate['trace']
+        self.assertEqual((trace['span_count'], trace['piece_count']), (3,4))
+        self.assertEqual(dict(zip((side[0] for side in trace['published_space_groups']), trace['side_piece_counts'], strict=True)),
+                         {'Kitchen':3, 'Dining':1})
+
+    def test_published_grouping_is_preserved_in_diagnostics_when_rounding_moves_edge(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = unary_union([box(0,0,40,8), box(0,0,8,24), box(16,0,24,24), box(32,0,40,24)])
+        seam = 16.016
+        owners, _, fp, _ = fixture({'a':core.intersection(box(0,0,40,seam)),
+                                   'b':core.intersection(box(0,seam,40,24))}, {})
+        result, trace = finite.assess_stroke(core, owners, LineString([(0,seam),(40,seam)]), fp.frame, {'grid':3000})
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'], 'rounding_moves_boundary')
+        self.assertCountEqual(trace['published_side_piece_counts'], [1,3])
+        self.assertEqual(trace['published_piece_count'], 4)
+        self.assertNotIn('side_piece_counts', trace)
+
+    def test_ambiguous_piece_is_not_assigned_by_preference(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        pieces = [box(0,0,8,8), box(10,0,18,8), box(20,6,24,14)]
+        self.assertIsNone(finite._group_cut_pieces(pieces, LineString([(0,8),(32,8)])))
+
+    def test_slanted_divider_can_group_four_pieces_exactly(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = unary_union([box(0,0,40,8), box(0,0,8,24), box(16,0,24,24), box(32,0,40,24)])
+        under = Polygon([(0,0),(40,0),(40,15.2),(0,12)])
+        owners, _, fp, _ = fixture({'a':core.intersection(under), 'b':core.difference(under)}, {})
+        result, trace = finite.assess_stroke(core, owners, LineString([(0,12),(40,15.2)]), fp.frame, {'grid':3000})
+        self.assertIsNotNone(result, trace)
+        self.assertEqual(trace['piece_count'], 4)
+        self.assertCountEqual(trace['side_piece_counts'], [1,3])
