@@ -12,7 +12,8 @@ from shapely import difference, union_all
 from shapely.geometry import LineString
 from shapely.ops import split
 
-from .space_plan import GRID, already_synced, effective_spaces, native_shapes, to_robot
+from .native_boundary_plan import plan_boundaries
+from .space_plan import GRID, already_synced, effective_spaces, matching_segments, native_shapes, to_robot
 from .room_coverage import analyze, require_complete
 
 WRITER_KEY = 'vacuum_manager.native_boundary_writer'
@@ -63,6 +64,28 @@ def single_operation(shapes, native, fp):
     if len(pieces) == 2 and any(_equals(pieces[i], a) and _equals(pieces[1-i], b) for i in range(2)):
         return {'kind': 'split', 'segment': next(iter(current)), 'points': pts}
     return None
+
+
+def published_preflight(snap, layout, areas, floors, observed_names):
+    """Compare the published Spaces with the freshly read robot map; never write."""
+    fp = snap['footprint']
+    shapes = effective_spaces(fp, layout, areas, floors)
+    native = native_shapes(fp, snap['content'])
+    names = {key: areas[key].name for key in shapes}
+    plan = plan_boundaries(shapes, native, fp, names)
+    candidate = single_operation(shapes, native, fp) if (
+        plan['status'] == 'planned' and len(plan['steps']) == 1 and not plan['island_assumptions']) else None
+    rows = []
+    for key, name in sorted(names.items(), key=lambda item: (item[1].casefold(), item[0])):
+        segments = matching_segments(shapes, native, [key])
+        current = observed_names.get(segments[0]) if len(segments) == 1 else None
+        rows.append({'area_name': name, 'segments': segments, 'current_name': current})
+    return {'status': plan['status'], 'robot_count': plan['robot_count'], 'target_count': plan['target_count'],
+            'steps': [{key: value for key, value in step.items() if key != 'lines'} for step in plan['steps']],
+            'blockers': [{key: value for key, value in block.items() if key != 'polygons'} for block in plan['blockers']],
+            'unsegmented': plan['unsegmented'], 'limited': plan['limited'],
+            'area_matches': rows, 'one_edit_candidate': bool(candidate), 'revision': layout['revision'],
+            'prior_write_unconfirmed': layout.get('native_sync') == 'unconfirmed'}
 
 
 def _review(snap, layout, areas, floors, plan_operation):

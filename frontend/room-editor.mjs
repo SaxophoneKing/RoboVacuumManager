@@ -8,7 +8,7 @@ const tuple = p => `${p.x},${p.y}`;
 const option = (value,label) => new Option(label,value);
 const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
 const SURFACE_COLOR = '#52e4ff';
-const zoneNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
+const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
 class VacuumManagerRoomEditor extends HTMLElement {
@@ -81,6 +81,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <button id="cancel-review">Back to assignments</button>
           </section>
         </section>
+        <section id="native-sync" aria-labelledby="native-heading" hidden>
+          <h2 id="native-heading">Native sync check</h2>
+          <p>Compare the published layout (not draft changes) with a fresh read of the active Roborock map and room names. Nothing is written or renamed.</p>
+          <button type="button" id="native-check">Check native sync</button>
+          <div id="native-report" hidden>
+            <p id="native-summary" role="status"></p>
+            <h3>Published Area names and robot segments</h3><ul id="native-areas"></ul>
+            <h3>Simulated boundary edits</h3><ol id="native-steps"></ol>
+            <p id="native-blockers"></p>
+          </div>
+        </section>
         <dialog id="newroom" aria-labelledby="roomtitle">
           <form id="newform">
             <h2 id="roomtitle">New Room</h2>
@@ -100,12 +111,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bindRobot(){
+    this.q('native-check').onclick=()=>void this._checkNative();
     this.q('robot-start').onclick=()=>void this._startRobotDraft();
     for(const id of ['divide','merge'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
     this.q('robot-cancel').onclick=()=>this._cancelRobot();
@@ -154,7 +166,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
-    this.review=false;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
+    this.review=false;this._nativeReport=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -245,7 +257,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this.mode==='divide'){
       if(!this.points.length){this.points=[p];this._setStatus('Now mark the other end of the dividing line.');this._render();}
       else void this._proposeRobot('divide',{points:[this.points[0],p].map(v=>[v.x,v.y]),
-        new_id:`zone-${Math.max(...this.regions.map(r=>zoneNumber(r.id)))+1}`,
+        new_id:`zone-${Math.max(...this.regions.map(r=>internalNumber(r.id)))+1}`,
         ...(this._source.surfaceId&&{surface_id:this._source.surfaceId})});
     }else this._robotPick(e.target.dataset?.region);
   }
@@ -285,8 +297,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       };
     });
   }
-  _robotLabel(zone,index){
-    return zone.id==='robot-unlabeled'?'Unlabeled':String(zoneNumber(zone.id)||index+1);
+  _zoneTitle(zone,index){
+    return `Zone ${index+1}${zone.id==='robot-unlabeled'?' (unlabeled at import)':''}`;
   }
   _renderRobot(){
     const ready=this._robotReady(), review=this.pending, tools=ready&&!this.mode&&!review&&!this.review;
@@ -327,7 +339,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     }
     for(const [index,zone] of this.regions.entries()){
       const button=document.createElement('button');button.type='button';button.dataset.zoneId=zone.id;
-      button.textContent=zone.id==='robot-unlabeled'?'Unlabeled at import':`Zone ${this._robotLabel(zone,index)}`;
+      button.textContent=this._zoneTitle(zone,index);
       button.setAttribute('aria-pressed',String(zone.id===this.selected));
       button.disabled=!ready||Boolean(review||this.review)||this.mode==='divide'||this.mode==='merge'&&zone.id===this.selected;
       button.onclick=()=>{this._robotPick(zone.id);(this.assigning?this.q(`assign-${zone.id}`):this.q('robot-zones').children[index])?.focus();};list.append(button);
@@ -349,7 +361,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(pending&&(r.id===pending.first||r.id===pending.other))continue;
       const selected=r.id===this.selected,el=this._path(r.polygons,COLORS[i%COLORS.length],pending?'.20':selected?'.56':'.35',selected);
       el.dataset.region=r.id;rooms.append(el);
-      this._label(r.polygons,this.assigning?(this._knownArea(r.area_id)?.name||this._robotLabel(r,i)):this._robotLabel(r,i),rooms,.04);
+      const area=this.assigning&&this._knownArea(r.area_id);
+      this._label(r.polygons,area?`${i+1} · ${area.name}`:String(i+1),rooms,.04);
     }
     if(choice){
       const first=this.regions.findIndex(r=>r.id===pending.first);
@@ -453,7 +466,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       return ()=>{
         this._data={...this._data,published:true,published_revision:result.published_revision};
         this._catalog={areas:result.areas,floors:result.floors};
-        this.regions=result.regions;this.newRooms=[];this.review=false;
+        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;
         this._setStatus(`Layout ${result.published_revision} published in Home Assistant. The robot map is unchanged.${
           result.native_sync==='unconfirmed'?' A previous native write remains unconfirmed; check the map before using Space Cleaning.':''}`,
           result.native_sync==='unconfirmed');
@@ -475,7 +488,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       const row=document.createElement('div'),label=document.createElement('label'),select=document.createElement('select');
       row.className='row';row.dataset.selected=String(r.id===this.selected);
       label.htmlFor=select.id=`assign-${r.id}`;
-      label.textContent=r.id==='robot-unlabeled'?'Unlabeled at import':`Zone ${this._robotLabel(r,i)}`;
+      label.textContent=this._zoneTitle(r,i);
       const current=this._knownArea(r.area_id);
       select.append(option('',r.area_id&&!current?'Missing Area — reassign':'Unassigned'));
       for(const a of areas)select.append(option(a.id,`${a.name}${captions.has(a.floor_id)?` · ${captions.get(a.floor_id)}`:''}`));
@@ -520,7 +533,59 @@ class VacuumManagerRoomEditor extends HTMLElement {
     catch(err){if(gen===this._generation)this._setStatus(err.message||'The room edit could not be verified.',true);}
     finally{if(gen===this._generation){this._busy=false;this._render();}}
   }
-  _render(){this._renderRobot();this._renderAssignments();}
+  _canCheckNative(){
+    return this._robotReady()&&this._data?.published_revision>0&&!this.mode&&!this.pending&&!this.review;
+  }
+  async _checkNative(){
+    if(!this._canCheckNative())return;
+    this._nativeReport=null;
+    this._setStatus('Reading the active Roborock map and room names. No changes will be sent.');
+    await this._perform(async()=>{
+      const report=await this._robotRequest('native_preflight',{published_revision:this._data.published_revision});
+      return ()=>{
+        this._nativeReport=report;
+        this._setStatus('Native sync check complete. The published layout and the robot are unchanged.');
+      };
+    });
+  }
+  _renderNative(){
+    this.q('native-sync').hidden=!this._data?.published_revision;
+    this.q('native-check').disabled=!this._canCheckNative();
+    const report=this._nativeReport;
+    this.q('native-report').hidden=!report;
+    if(!report)return;
+    const descriptions={matches:'Boundaries already match.',planned:'A complete boundary change was simulated.',
+      partial:'Only part of the boundary change could be simulated.',blocked:'No complete boundary change was verified.'};
+    const candidate=report.one_edit_candidate?' One exact single-edit candidate was found.':
+      report.status==='matches'?'':' No single-edit write candidate was verified for the complete layout.';
+    this.q('native-summary').textContent=`Published layout ${report.revision}: ${report.robot_count} robot segments / `+
+      `${report.target_count} published Spaces. ${descriptions[report.status]||''}${candidate} `+
+      'This build checks only; it does not send robot or server edits.'+
+      (report.prior_write_unconfirmed?' A prior robot write is still marked unconfirmed.':'');
+    const areas=this.q('native-areas');areas.replaceChildren();
+    for(const {area_name,segments,current_name} of report.area_matches){
+      const row=document.createElement('li');
+      const detail=segments.length===1?`exact segment ${segments[0]}; ${current_name?
+        `reported name: ${current_name}${current_name===area_name?' (matches)':' (differs)'}`:'no name reported'}`:
+        segments.length?`spans segments ${segments.join(', ')}; not a one-room naming match`:'no exact native match';
+      row.textContent=`${area_name}: ${detail}`;areas.append(row);
+    }
+    const steps=this.q('native-steps');steps.replaceChildren();
+    for(const step of report.steps){
+      const row=document.createElement('li');
+      row.textContent=`${step.kind==='split'?'Divide':'Merge'} ${step.inputs.join(' + ')} → ${step.outputs.join(' + ')}`+
+        ` (${step.groups.map(group=>group.join(' + ')).join(' / ')})`+
+        (step.temporary?' — intermediate merge':'')+(step.island_assumption?' — detached floor needs verification':'');
+      steps.append(row);
+    }
+    const problems=[];
+    if(report.unsegmented)problems.push('The robot has unsegmented traversable floor');
+    const blocked=new Set(report.blockers.flatMap(block=>block.areas));
+    if(blocked.size)problems.push(`Unresolved Spaces: ${[...blocked].join(', ')}`);
+    if(report.limited)problems.push('The simulation reached its search limit');
+    this.q('native-blockers').textContent=problems.join('. ')+(problems.length?'.':'');
+  }
+  _render(){this._renderRobot();this._renderAssignments();this._renderNative();}
 }
 
 if(!customElements.get('vacuum-manager-room-editor'))customElements.define('vacuum-manager-room-editor',VacuumManagerRoomEditor);

@@ -18,7 +18,7 @@ from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
-from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
+from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .robot_room_draft import (
     prepare_assigned as prepare_robot_assignments,
@@ -437,6 +437,52 @@ async def _publish_robot_draft(hass, connection, msg, saved, snap, binding):
             'published': True, 'native_sync': layout['native_sync'], **_area_catalog(*_choices(hass))}
 
 
+def _reported_room_names(records):
+    """Names from Core's active-map room table, never inferred from segment IDs."""
+    names, seen = {}, set()
+    for room in records or ():
+        key, name = getattr(room, 'segment_id', None), getattr(room, 'raw_name', None)
+        if type(key) is not int:
+            continue
+        if key in seen:
+            names.pop(key, None)
+        elif isinstance(name, str) and name.strip() and len(name) <= 128:
+            names[key] = name
+        seen.add(key)
+    return names
+
+
+async def _native_preflight(hass, connection, msg, snap, binding):
+    # Use Core's existing configured transport; no extra credentials, direct server
+    # login, map selection, or map-edit command. _refresh_map requires discovery done.
+    from .space_api import _coordinator, _refresh_map
+
+    store, lock = hass.data[_KEY]
+    async with lock:
+        layout = await store.async_load() or {}
+        if not layout.get('regions'):
+            raise ValueError('Publish a local layout before checking native sync.')
+        if layout.get('revision') != msg.get('published_revision'):
+            raise ValueError('The published layout changed. Reload before checking native sync.')
+        await _refresh_map(hass, snap)
+        fresh_binding = _context(hass, connection)
+        if fresh_binding != binding:
+            raise ValueError('The configured robot, active map, or calibration changed. Reload before checking sync.')
+        fresh = await _snapshot(hass, *fresh_binding)
+        if (fresh['flag'] != snap['flag'] or not _same_frame(fresh, layout)
+                or layout.get('footprint') != fresh['footprint'].identity
+                or layout.get('space_calibration') != fresh['context']['legacy_signature']):
+            raise ValueError('The refreshed map or footprint no longer matches the published layout. Nothing was changed.')
+        coord = _coordinator(hass, fresh['selected'])
+        observed = _reported_room_names(getattr(coord.properties_api.home, 'current_rooms', ()))
+        areas, floors = _choices(hass)
+        result = await hass.async_add_executor_job(published_preflight, fresh, layout, areas, floors, observed)
+        if _context(hass, connection) != binding or _choices(hass) != (areas, floors):
+            raise ValueError('The binding or Area catalog changed during the sync check. Reload and try again.')
+        _source(hass, fresh)
+        return result
+
+
 def _check_robot_publish(fp, saved, areas, floors):
     return prepare_robot_assignments(fp, saved['regions'], saved.get('new_rooms', []), areas, floors, publishing=True)
 
@@ -523,9 +569,11 @@ async def robot_room_draft(hass, connection, msg):
                               'regions': regions, 'new_rooms': new_rooms, 'published': False}
                 elif action == 'publish':
                     result = await _publish_robot_draft(hass, connection, msg, saved, snap, binding)
+                elif action == 'native_preflight':
+                    result = await _native_preflight(hass, connection, msg, snap, binding)
                 else:
                     raise ValueError('Unknown robot-map draft operation.')
-            if action != 'publish':
+            if action not in ('publish', 'native_preflight'):
                 _source(hass, snap)
             if action == 'save':
                 await store.async_save(result)

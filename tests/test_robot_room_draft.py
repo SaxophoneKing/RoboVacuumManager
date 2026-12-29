@@ -4,8 +4,9 @@ from copy import deepcopy
 from dataclasses import replace
 from importlib import import_module
 from types import SimpleNamespace as S
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from shapely import union_all
 from shapely.geometry import LineString, box
@@ -333,3 +334,61 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
                 api.websocket_api, 'async_register_command', lambda _, handler: registered.append(handler), create=True):
             api.setup_room_api(self.hass)
         self.assertEqual(registered, [api.robot_room_draft])
+
+    async def _publish_for_preflight(self, *, merge=False):
+        from test_space_cleaning import api as space_api
+
+        self.snap.update(flag=1, selected=None)
+        regions, plans = await self._assigned(with_plan=not merge)
+        await self.command('save', regions=regions, new_rooms=plans)
+        await self.command('publish', revision=1)
+        self.enterContext(patch.dict(sys.modules, {'vm_adapter_test.space_api': space_api}))
+        self.refresh = self.enterContext(patch.object(space_api, '_refresh_map'))
+        self.enterContext(patch.object(space_api, '_coordinator', return_value=S(properties_api=S(home=S(
+            current_rooms=[S(segment_id=1, raw_name='Old room'), S(segment_id=2, raw_name='Nursery')])))))
+        self.published.writes.clear()
+        self.private.writes.clear()
+        self.writer = AsyncMock(side_effect=AssertionError('Preflight must not call the writer'))
+        self.enterContext(patch.dict(self.hass.data, {api.WRITER_KEY: self.writer}))
+        self.addCleanup(self.writer.assert_not_awaited)
+
+    async def test_preflight_reads_fresh_boundaries_and_reports_names_without_writing(self):
+        await self._publish_for_preflight()
+        await self.command('native_preflight', revision=1, published_revision=7, regions=[])
+        self.refresh.assert_awaited_once()
+        self.assertFalse(self.errors)
+        result = self.results[-1]
+        self.assertEqual(result['status'], 'matches')
+        self.assertEqual(result['area_matches'], [
+            {'area_name':'Kitchen', 'segments':[1], 'current_name':'Old room'},
+            {'area_name':'Nursery', 'segments':[2], 'current_name':'Nursery'}])
+        self.assertFalse(result['steps'])
+        self.assertFalse(self.published.writes or self.private.writes)
+
+    async def test_preflight_verifies_geometry_but_not_a_write_for_one_exact_merge(self):
+        await self._publish_for_preflight(merge=True)
+        await self.command('native_preflight', revision=1, published_revision=7)
+        self.assertFalse(self.errors)
+        result = self.results[-1]
+        self.assertTrue(result['one_edit_candidate'])
+        self.assertEqual(result['steps'][0]['kind'], 'merge')
+        self.assertEqual(result['area_matches'], [{'area_name':'Kitchen', 'segments':[1,2], 'current_name':None}])
+        self.assertFalse(self.published.writes or self.private.writes)
+
+    async def test_preflight_blocks_changed_revision_and_different_fresh_footprint(self):
+        await self._publish_for_preflight(merge=True)
+        await self.command('native_preflight', revision=1, published_revision=6)
+        self.assertIn('published layout changed', self.errors[-1])
+        self.refresh.assert_not_awaited()
+
+        async def update(*_):
+            self.snap['footprint'] = replace(self.fp, identity='changed')
+
+        self.refresh.side_effect = update
+        await self.command('native_preflight', revision=1, published_revision=7)
+        self.assertIn('no longer matches the published layout', self.errors[-1])
+        self.assertFalse(self.published.writes or self.private.writes)
+
+    def test_preflight_drops_duplicate_and_unreported_room_names(self):
+        self.assertEqual(api._reported_room_names([S(segment_id=1, raw_name='A'), S(segment_id=1, raw_name='A'),
+                                                   S(segment_id=2, raw_name=None), S(segment_id=3, raw_name='B')]), {3:'B'})
