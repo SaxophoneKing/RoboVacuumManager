@@ -1,5 +1,5 @@
 """Administrator room editor backed by the cached Roborock map and local storage."""
-from asyncio import Lock, sleep
+from asyncio import Lock, sleep, timeout
 from base64 import b64encode
 from dataclasses import asdict, replace
 import hashlib
@@ -19,6 +19,7 @@ from .discovery import discover, map_entries, matching_device_entries, robovac_e
 from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
 from .native_divide_test import CONFIRM, TEST_KEY, divide_baseline, verify_divide
+from .native_map_diagnostics import describe_native_map
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
 from .roborock_lan_probe import LanProbeResult, load_bindings, probe_lan_status
@@ -35,6 +36,10 @@ from .settings import _coordinates_valid
 _KEY = f"{DOMAIN}.room_editor"
 _DRAFT_KEY = f"{DOMAIN}.robot_room_draft"
 _LAN_RPC_KEY = f"{DOMAIN}.lan_rpc"
+_DIAGNOSTIC_KEY = f"{DOMAIN}.native_diagnostics"
+LIVE_DIVIDE_ENABLED = False
+_DIAGNOSTIC_SECONDS = 28
+_NATIVE_REFRESH_SECONDS = 20
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -42,8 +47,10 @@ def setup_room_api(hass):
     hass.data[_KEY] = (Store(hass, 1, _KEY), Lock())
     hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
     hass.data[_LAN_RPC_KEY] = Lock()
+    hass.data[_DIAGNOSTIC_KEY] = Lock()
     # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
+    websocket_api.async_register_command(hass, native_map_diagnostics)
     websocket_api.async_register_command(hass, check_lan_session)
     websocket_api.async_register_command(hass, test_lan_rpc)
 
@@ -588,6 +595,82 @@ async def _test_native_divide(hass, connection, msg, saved, snap, binding):
         return receipt
 
 
+async def _collect_native_diagnostics(hass, connection):
+    binding = _context(hass, connection)
+    _, selected, _ = binding
+    check_versions()
+    coord = select_v1_coordinator(*_upstream(hass, selected))
+    home = coord.properties_api.home
+    before = dict(home.home_map_content or {})
+    refreshed, warning = False, None
+    if getattr(home, '_discovery_completed', False) is not True:
+        warning = 'Core map discovery is not complete. No refresh was requested.'
+    else:
+        try:
+            async with timeout(_NATIVE_REFRESH_SECONDS):
+                # In the pinned HomeTrait, refresh() checks discovery state
+                # before its first await. Call it directly: the coordinator's
+                # update_map() invokes discovery, which can load other floors.
+                await home.refresh()
+        except TimeoutError:
+            warning = 'Core did not complete an active-map refresh before the timeout.'
+        except Exception:
+            warning = 'Core could not refresh the active map or room table.'
+        else:
+            refreshed = True
+    if _context(hass, connection) != binding or select_v1_coordinator(*_upstream(hass, selected)) is not coord:
+        raise ValueError('The configured map or vacuum changed during diagnostics. No report was returned.')
+    try:
+        snap = await _snapshot(hass, *binding)
+    except ValueError as err:
+        if warning:
+            raise ValueError(f'{warning} No confirmed active cached map was available: {err}') from None
+        raise
+    freshness = 'refreshed' if refreshed and snap['content'] is not before.get(snap['flag']) else 'cached'
+    if freshness == 'cached' and warning is None:
+        warning = 'Core returned no replacement active-map snapshot.'
+    records = tuple(getattr(home, 'current_rooms', None) or ())
+    table_ids = {key for room in records if type(key := getattr(room, 'segment_id', None)) is int and 1 <= key <= 31}
+    # Read local references without committing, modifying or rearming anything.
+    draft_store, _ = hass.data[_DRAFT_KEY]
+    published_store, _ = hass.data[_KEY]
+    saved = await draft_store.async_load() or {}
+    published = await published_store.async_load() or {}
+    result = await hass.async_add_executor_job(describe_native_map, snap, saved, published,
+        _reported_room_names(records), table_ids, *_choices(hass))
+    if _context(hass, connection) != binding or select_v1_coordinator(*_upstream(hass, selected)) is not coord:
+        raise ValueError('The configured map or vacuum changed during diagnostics. No report was returned.')
+    _source(hass, snap)
+    return {'build_id': BUILD_ID, 'freshness': freshness, 'warning': warning, **result}
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): f'{DOMAIN}/room_layout/native_map_diagnostics',
+    vol.Required('build_id'): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def native_map_diagnostics(hass, connection, msg):
+    """Read the configured active map, even if the HA draft/layout no longer matches."""
+    if msg.get('build_id') != BUILD_ID:
+        connection.send_error(msg['id'], 'build_mismatch',
+                              'Room editor and backend builds do not match. Reload Home Assistant.')
+        return
+    lock = hass.data[_DIAGNOSTIC_KEY]
+    if lock.locked():
+        connection.send_error(msg['id'], 'diagnostics_busy', 'Native map diagnostics are already running.')
+        return
+    try:
+        async with lock, timeout(_DIAGNOSTIC_SECONDS):
+            result = await _collect_native_diagnostics(hass, connection)
+    except TimeoutError:
+        connection.send_error(msg['id'], 'diagnostics_timeout', 'Native map diagnostics timed out.')
+    except Exception as err:
+        _send_error(connection, msg, err)
+    else:
+        connection.send_result(msg['id'], result)
+
+
 @websocket_api.websocket_command({vol.Required('type'): f'{DOMAIN}/room_layout/lan_session'})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -681,6 +764,10 @@ def _check_robot_publish(fp, saved, areas, floors):
 @websocket_api.async_response
 async def robot_room_draft(hass, connection, msg):
     """Edit a private draft, then explicitly publish a checked revision in HA only."""
+    if msg['action'] == 'native_divide_test' and not LIVE_DIVIDE_ENABLED:
+        connection.send_error(msg['id'], 'divide_paused',
+                              'Live Divide is paused in this release. No Divide was sent.')
+        return
     store, lock = hass.data[_DRAFT_KEY]
     try:
         async with lock:
@@ -706,6 +793,7 @@ async def robot_room_draft(hass, connection, msg):
                           'revision': revision, 'stale': stale, 'regions': regions, 'new_rooms': new_rooms,
                           'published_revision': published_layout.get('revision', 0), 'published': published,
                           TEST_KEY: published_layout.get(TEST_KEY),
+                          'live_divide_enabled': LIVE_DIVIDE_ENABLED,
                           'source': {'size': list(fp.size), 'identity': fp.identity, 'unresolved': fp.unresolved,
                                      'surface_id': fp.surface_id, 'outline': shape_rings(fp.shape),
                                      'image': b64encode(fp.png).decode('ascii')}}

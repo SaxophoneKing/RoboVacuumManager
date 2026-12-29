@@ -11,10 +11,11 @@ class FakeElement {
   get options(){return this.children;}
   focus(){}
 }
-function editor(confirm=()=>true){
+function editor(confirm=()=>true,timers={setTimeout,clearTimeout}){
   let element;
   const assets=readFileSync(new URL('../custom_components/vacuum_manager/www/vacuum-manager-rooms.js',import.meta.url),'utf8');
   runInNewContext(assets,{
+    ...timers,
     HTMLElement:class {},
     customElements:{get:()=>null,define:(name,cls)=>{element=cls;}},
     document:{createElement:tag=>new FakeElement(tag),createElementNS:(_,tag)=>new FakeElement(tag)},
@@ -31,8 +32,8 @@ function editor(confirm=()=>true){
 const outline=[[[{x:0,y:0},{x:6,y:0},{x:6,y:6},{x:0,y:6}]]];
 const clipped=[[[{x:0,y:0},{x:4,y:0},{x:4,y:6},{x:0,y:6}]]];
 
-function draftEditor(confirm) {
-  const e=editor(confirm),nodes=new Map(),calls=[];
+function draftEditor(confirm,timers) {
+  const e=editor(confirm,timers),nodes=new Map(),calls=[];
   Object.assign(e,{_data:{signature:'frame',revision:0},_size:[12,10],
     _source:{identity:'footprint',outline,unresolved:0,surfaceId:'scan'},regions:[],newRooms:[],points:[],undo:[],dirty:false});
   e.q=id=>{
@@ -495,6 +496,7 @@ test('the one-time Divide test requires valid LAN evidence and explicit confirma
   const {e,calls}=draftEditor(message=>{text=message;return approved;});
   await e._loadRobot();
   e._data.published=true;
+  e._data.live_divide_enabled=true;
   const dry={status:'ready',map_flag:0,map_index:1,published_revision:7,segment:3,endpoints_mm:[[10,20],[30,40]]};
   e._nativeReport={revision:7,native_divide_test:null,divide_test_stamp:'fixture',split_dry_run:dry};
   e._renderNative=()=>e._renderDivideTest();
@@ -521,4 +523,83 @@ test('the one-time Divide test requires valid LAN evidence and explicit confirma
   await waiting;
   assert.match(e.q('native-divide-result').textContent,/retry acknowledgment seen.*no recognized terminal reply.*intended split verified.*segments 3 and 8/);
   assert.equal(e.q('native-divide-test').disabled,true);
+});
+
+const diagnosticFixture = build_id => ({build_id, freshness:'refreshed', active_flag:0, map_index:1,
+  map_sequence:8, frame:[30,100,5,1,4], size:[20,4], scan_cells:0, unknown_cells:0,
+  comparison:{draft_revision:3,published_revision:9,draft_frame:'match',draft_footprint:'differs',
+    published_frame:'match',published_footprint:'differs',published_binding_calibration:'match',published_size:[20,4]},
+  divide_receipt:{state:'complete',status:'accepted',segment:3,send_attempts:1,retry_ack_seen:true,
+    readback:'map_changed',unconfirmed:true},overlap_status:'compared',
+  segments:[{id:4,name:'Dining',map_room:true,table_entry:true,area_px2:48,component_count:2,
+    published_overlaps:[{area_name:'Dining',px2:32},{area_name:'Kitchen',px2:16}],
+    small_pieces:[{bounds:[0,0,4,4],area_px2:16,published_overlaps:[{area_name:'Kitchen',px2:16}]}]}]});
+
+test('diagnostics click has adjacent progress and needs neither a usable editor frame nor a published revision',async()=>{
+  const {e,calls}=draftEditor();
+  const working=e.regions;
+  e._data=null;e._source=null;e._needsRefresh=true;
+  e._bindRobot();e._renderNativeDiagnostics();
+  let finish;
+  e._hass.callWS=request=>{calls.push(request);return new Promise(resolve=>{finish=resolve;});};
+  const button=e.q('native-diag-read'),waiting=button.onclick();
+  assert.equal(e.q('native-diagnostics').hidden,false);
+  assert.equal(button.disabled,true);
+  assert.match(e.q('native-diag-status').textContent,/Reading the active Roborock map and room table/);
+  await button.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    {type:'vacuum_manager/room_layout/native_map_diagnostics',build_id:e.testBuild}]);
+  finish(diagnosticFixture(e.testBuild));
+  await waiting;
+  assert.equal(button.disabled,false);
+  assert.equal(e.regions,working);
+  assert.equal(e.q('native-diag-report').hidden,false);
+  assert.match(e.q('native-diag-map').textContent,/Active map flag 0; V1 index 1/);
+  assert.match(e.q('native-diag-comparison').children[0].textContent,/Saved draft 3: .*footprint differs/);
+  assert.match(e.q('native-diag-segments').children[0].children[0].children[0].textContent,/published overlap: Kitchen: 16 px²/);
+  assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+  assert.equal(e._nativeReport,undefined);
+});
+
+test('diagnostics shows cached fallback, build error and browser timeout without a silent retry',async()=>{
+  let timeout,clears=0;
+  const timers={setTimeout:(callback,ms)=>{assert.equal(ms,35000);timeout=callback;return 1;},
+    clearTimeout:()=>{clears++;}};
+  const {e,calls}=draftEditor(undefined,timers);
+  const data=diagnosticFixture(e.testBuild);
+  e._hass.callWS=async()=>({...data,freshness:'cached',warning:'No refresh was requested.'});
+  await e._readNativeDiagnostics();
+  assert.match(e.q('native-diag-status').textContent,/Cached result only. No refresh was requested/);
+  e._hass.callWS=async()=>({...data,build_id:'older'});
+  await e._readNativeDiagnostics();
+  assert.match(e.q('native-diag-status').textContent,/builds do not match/);
+  assert.equal(e.q('native-diag-report').hidden,true);
+  let late;
+  e._hass.callWS=request=>{calls.push(request);return new Promise(resolve=>{late=resolve;});};
+  const waiting=e._readNativeDiagnostics();
+  timeout();await waiting;
+  assert.match(e.q('native-diag-status').textContent,/No response.*35 seconds/);
+  assert.equal(e.q('native-diag-read').disabled,false);
+  late(data);await Promise.resolve();
+  assert.equal(e.q('native-diag-report').hidden,true);
+  assert.equal(calls.length,1);
+  assert.equal(clears,3);
+});
+
+test('sync preflight errors appear by its button and the read-only release cannot arm Divide',async()=>{
+  const {e}=draftEditor(()=>{throw new Error('must not confirm');});
+  await e._loadRobot();
+  e._bindRobot();
+  e._hass.callWS=async()=>{throw new Error('The refreshed map or footprint no longer matches.');};
+  const waiting=e.q('native-check').onclick();
+  assert.match(e.q('native-check-status').textContent,/Reading the active Roborock map and room names/);
+  await waiting;
+  assert.match(e.q('native-check-status').textContent,/footprint no longer matches.*Native Map Diagnostics/);
+  e._data.published=true;e._data.live_divide_enabled=false;
+  e._nativeReport={revision:7,divide_test_stamp:'old',split_dry_run:{status:'ready'}};
+  e._lanRpc={state:'matched',request_id:6,reply_id:6,send_attempts:1};
+  e._renderDivideTest();
+  assert.equal(e.q('native-divide-test').hidden,true);
+  assert.equal(e.q('native-divide-test').disabled,true);
+  await e._testNativeDivide();
 });

@@ -69,6 +69,15 @@ const STROKE_STEPS = {
 };
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
+async function withNativeReadDeadline(read){
+  let timer;
+  try{
+    return await Promise.race([read(),new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error('No response from Home Assistant within 35 seconds.')),35000);
+    })]);
+  }finally{clearTimeout(timer);}
+}
+
 class VacuumManagerRoomEditor extends HTMLElement {
   constructor(){
     super();
@@ -91,7 +100,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         .row[data-selected=true]{border-color:var(--primary-color)}
         .row button{display:flex;align-items:center;gap:8px} .swatch{width:1em;height:1em;border-radius:3px;display:inline-block}
         .row select{max-width:100%}
-        #status[data-error=true]{color:var(--error-color)}
+        #status[data-error=true],#native-diag-status[data-error=true],#native-check-status[data-error=true]{color:var(--error-color)}
         .muted{color:var(--secondary-text-color)}
         dialog{max-width:min(440px,85vw);background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:12px;padding:20px}
         dialog::backdrop{background:#0007}dialog label{display:grid;gap:4px;margin:10px 0}
@@ -140,14 +149,28 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <button id="cancel-review">Back to assignments</button>
           </section>
         </section>
+        <section id="native-diagnostics" aria-labelledby="native-diag-heading" hidden>
+          <h2 id="native-diag-heading">Native Map Diagnostics</h2>
+          <p>Inspect the active Roborock map and room table without saving a draft, publishing, or editing the robot. A matching layout is not required.</p>
+          <button type="button" id="native-diag-read" aria-describedby="native-diag-status">Read Native Map Diagnostics</button>
+          <p id="native-diag-status" role="status" aria-live="polite"></p>
+          <div id="native-diag-report" hidden>
+            <p id="native-diag-map"></p>
+            <h3>Saved references</h3><ul id="native-diag-comparison"></ul>
+            <p id="native-diag-receipt"></p>
+            <h3>Native segments and room names</h3><p id="native-diag-overlap" class="muted"></p>
+            <ul id="native-diag-segments"></ul>
+          </div>
+        </section>
         <section id="native-sync" aria-labelledby="native-heading" hidden>
           <h2 id="native-heading">Native sync check</h2>
           <p>Compare the published layout (not draft changes) with a fresh read of the active Roborock map and room names. Nothing is written or renamed.</p>
           <div class="tools">
-            <button type="button" id="native-check">Check native sync</button>
+            <button type="button" id="native-check" aria-describedby="native-check-status">Check native sync</button>
             <button type="button" id="native-lan-check">Check LAN session</button>
             <button type="button" id="native-lan-rpc" aria-describedby="native-lan-rpc-status">Test LAN RPC</button>
           </div>
+          <p id="native-check-status" role="status" aria-live="polite"></p>
           <p id="native-lan-status" class="muted" role="status"></p>
           <p id="native-lan-rpc-status" class="muted" role="status"></p>
           <div class="tools"><button type="button" id="native-divide-test" aria-describedby="native-divide-result">Run one-time live Divide test</button></div>
@@ -188,13 +211,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
+    this._nativeDiagRun=null;this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bindRobot(){
-    this.q('native-check').onclick=()=>void this._checkNative();
+    this.q('native-check').onclick=()=>this._checkNative();
+    this.q('native-diag-read').onclick=()=>this._readNativeDiagnostics();
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
     this.q('native-divide-test').onclick=()=>void this._testNativeDivide();
@@ -252,6 +276,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
+    this._nativeStatus('native-check-status','');
     this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
@@ -627,20 +652,114 @@ class VacuumManagerRoomEditor extends HTMLElement {
     catch(err){if(gen===this._generation)this._setStatus(err.message||'The room edit could not be verified.',true);}
     finally{if(gen===this._generation){this._busy=false;this._render();}}
   }
+  _nativeStatus(id,text,error=false){
+    const status=this.q(id);status.textContent=text;status.dataset.error=String(error);
+  }
+  _renderNativeDiagnostics(){
+    const allowed=this._hass?.user?.is_admin===true;
+    this.q('native-diagnostics').hidden=!allowed;
+    this.q('native-diag-read').disabled=!allowed||Boolean(this._nativeDiagRun);
+  }
+  async _readNativeDiagnostics(){
+    if(!this._hass?.user?.is_admin||this._nativeDiagRun)return;
+    const run=this._nativeDiagRun={};
+    this.q('native-diag-report').hidden=true;
+    const status=(text,error=false)=>this._nativeStatus('native-diag-status',text,error);
+    status('Reading the active Roborock map and room table. No changes will be sent.');
+    this._renderNativeDiagnostics();
+    try{
+      const report=await withNativeReadDeadline(()=>this._hass.callWS({
+        type:'vacuum_manager/room_layout/native_map_diagnostics',build_id:ROOM_BUILD}));
+      if(this._nativeDiagRun!==run)return;
+      if(report?.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
+      this._showNativeDiagnostics(report);
+      status(report.freshness==='refreshed'?'Read complete. Core refreshed the active map and room table.':
+        `Cached result only. ${report.warning||'A fresh read was not confirmed.'}`);
+    }catch(err){
+      if(this._nativeDiagRun===run)status(err?.message||'Native map diagnostics could not return a report.',true);
+    }finally{
+      if(this._nativeDiagRun===run){this._nativeDiagRun=null;this._renderNativeDiagnostics();}
+    }
+  }
+  _showNativeDiagnostics(report){
+    const [left,top,width,height,scale]=report.frame;
+    this.q('native-diag-map').textContent=`Active map flag ${report.active_flag}; V1 index ${report.map_index??'not reported'}; `+
+      `frame sequence ${report.map_sequence??'not reported'}. Grid origin (${left}, ${top}), grid ${width} × ${height}, `+
+      `render scale ${scale}×, image ${report.size.join(' × ')} px. Scan: ${report.scan_cells}; unknown: ${report.unknown_cells} cells.`;
+    const compare=report.comparison;
+    const result={match:'matches',differs:'differs',not_recorded:'not recorded'};
+    const outcome=key=>result[compare[key]]||'unavailable';
+    const row=(list,text)=>{const li=document.createElement('li');li.textContent=text;list.append(li);return li;};
+    const comparisons=this.q('native-diag-comparison');comparisons.replaceChildren();
+    row(comparisons,compare.draft_revision==null?'No saved draft.':`Saved draft ${compare.draft_revision}: `+
+      `map frame/binding ${outcome('draft_frame')}; footprint ${outcome('draft_footprint')}.`);
+    row(comparisons,compare.published_revision==null?'No published layout.':`Published layout ${compare.published_revision}: `+
+      `map frame/binding ${outcome('published_frame')}; footprint ${outcome('published_footprint')}; `+
+      `Space binding/calibration ${outcome('published_binding_calibration')}; saved image `+
+      `${compare.published_size?.join(' × ')||'not recorded'} px.`);
+    row(comparisons,'Older saves store fingerprints, not individual historical grid fields. A difference does not identify which input changed.');
+    const receipt=report.divide_receipt;
+    this.q('native-diag-receipt').textContent=receipt?`Stored Divide receipt: segment ${receipt.segment??'not recorded'}, `+
+      `${receipt.send_attempts??'unknown'} send attempt(s), ${receipt.retry_ack_seen?'retry acknowledgment seen, ':''}`+
+      `terminal result ${receipt.status||'not recorded'}, read-back ${receipt.readback||'not recorded'}. `+
+      (receipt.unconfirmed?'Still unconfirmed. ':'')+'Diagnostics do not clear the receipt.':'No stored Divide receipt.';
+    const overlap={compared:'Overlap shows current native floor against published Home Assistant Area outlines. It does not verify or change either layout.',
+      frame_not_verified:'Not comparing published Areas: the saved frame or calibration is not verified against this map.',
+      no_published_layout:'No published Area outlines to compare.',no_known_areas:'No current Home Assistant Areas for the published outlines.',
+      unavailable:'Published Area outlines could not be compared.'};
+    this.q('native-diag-overlap').textContent=(overlap[report.overlap_status]||'')+' Native names are not cleaning presets.';
+    const summary=rows=>rows.map(({area_name,px2})=>`${area_name}: ${px2} px²`).join(', ');
+    const segments=this.q('native-diag-segments');segments.replaceChildren();
+    if(!report.segments.length)row(segments,'No native segment IDs reported for this map.');
+    for(const segment of report.segments){
+      const evidence=[segment.map_room?'map room':'no map room',segment.table_entry?'room table':'no room-table entry'];
+      if(segment.component_count!=null)evidence.push(`${segment.component_count} floor piece(s), ${segment.area_px2} px²`);
+      else evidence.push('no verified traversable shape');
+      if(segment.published_overlaps.length)evidence.push(`published overlap: ${summary(segment.published_overlaps)}`);
+      const item=row(segments,`Segment ${segment.id} — ${segment.name||'no name reported'} (${evidence.join('; ')}).`);
+      if(segment.small_pieces.length){
+        const pieces=document.createElement('ul');item.append(pieces);
+        for(const part of segment.small_pieces){
+          const [x0,y0,x1,y1]=part.bounds;
+          row(pieces,`${part.area_px2} px² at image bounds (${x0}, ${y0})–(${x1}, ${y1})`+
+            (part.published_overlaps.length?`; published overlap: ${summary(part.published_overlaps)}`:'')+'.');
+        }
+        if(segment.component_count>segment.small_pieces.length)row(pieces,'Showing the smallest eight floor pieces.');
+      }
+    }
+    this.q('native-diag-report').hidden=false;
+  }
   _canCheckNative(){
     return this._robotReady()&&this._data?.published_revision>0&&!this.mode&&!this.pending&&!this.review;
   }
   async _checkNative(){
-    if(!this._canCheckNative())return;
+    const status=(text,error=false)=>this._nativeStatus('native-check-status',text,error);
+    if(!this._canCheckNative()){
+      status('Sync preflight is unavailable for the current editor state. Use Native Map Diagnostics.',true);
+      return;
+    }
     this._nativeReport=null;this._showNativeLine=false;this._nativeTrial=null;
-    this._setStatus('Reading the active Roborock map and room names. No changes will be sent.');
-    await this._perform(async()=>{
-      const report=await this._robotRequest('native_preflight',{published_revision:this._data.published_revision});
-      return ()=>{
-        this._nativeReport=report;
-        this._setStatus('Native sync check complete. The published layout and the robot are unchanged.');
-      };
-    });
+    status('Reading the active Roborock map and room names. No changes will be sent.');
+    const gen=this._generation;
+    try{
+      await this._perform(async()=>{
+        try{
+          const report=await withNativeReadDeadline(()=>this._robotRequest('native_preflight',
+            {published_revision:this._data.published_revision}));
+          return ()=>{
+            this._nativeReport=report;
+            status('Native sync check complete. The published layout and the robot are unchanged.');
+          };
+        }catch(err){
+          return ()=>status(`${err?.message||'Sync preflight failed.'} Use Native Map Diagnostics for the current map.`,true);
+        }
+      });
+    }catch{
+      if(gen===this._generation){
+        this._busy=false;this._nativeReport=null;this.q('native-check').disabled=!this._canCheckNative();
+        status('The editor could not display the sync check. Use Native Map Diagnostics.',true);
+      }
+    }
   }
   async _checkLanSession(){
     if(!this._canCheckNative())return;
@@ -687,7 +806,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _canTestNativeDivide(){
     const lan=this._lanRpc,report=this._nativeReport;
-    return Boolean(this._canCheckNative()&&this._data?.published&&!this.dirty&&
+    return Boolean(this._data?.live_divide_enabled===true&&this._canCheckNative()&&this._data?.published&&!this.dirty&&
       !this._divideTest&&!this._data.native_divide_test&&!report?.native_divide_test&&
       report?.revision===this._data.published_revision&&report?.divide_test_stamp&&
       report.split_dry_run?.status==='ready'&&lan?.state==='matched'&&lan.send_attempts===1&&
@@ -711,9 +830,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(gen===this._generation&&this._divideTest===running){this._divideTest={state:'no_result'};this._render();}
   }
   _renderDivideTest(){
+    this.q('native-divide-test').hidden=this._data?.live_divide_enabled!==true;
     this.q('native-divide-test').disabled=!this._canTestNativeDivide();
     const result=this._divideTest||this._data?.native_divide_test||this._nativeReport?.native_divide_test;
-    let text='Dock the vacuum, run Test LAN RPC and Check native sync, and review the exact Divide. This test can send once per installation.';
+    let text=this._data?.live_divide_enabled===true?
+      'Dock the vacuum, run Test LAN RPC and Check native sync, and review the exact Divide. This test can send once per installation.':
+      'Live Divide is paused in this release.';
     if(result?.state==='running')text='Revalidating the map, testing one Divide, and reading the native map back. Keep the vacuum docked.';
     else if(result?.state==='pending'||result?.state==='no_result')text='No completed receipt is available. Reload the editor and inspect the native map; do not resend.';
     else if(result?.status==='not_sent')text='The Divide was not sent. Reload and recheck the map and LAN session.';
@@ -955,7 +1077,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(report.limited)problems.push('The simulation reached its search limit');
     this.q('native-blockers').textContent=problems.join('. ')+(problems.length?'.':'');
   }
-  _render(){this._renderRobot();this._renderAssignments();this._renderNative();}
+  _render(){this._renderNativeDiagnostics();this._renderRobot();this._renderAssignments();this._renderNative();}
 }
 
 if(!customElements.get('vacuum-manager-room-editor'))customElements.define('vacuum-manager-room-editor',VacuumManagerRoomEditor);

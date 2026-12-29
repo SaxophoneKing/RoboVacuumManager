@@ -333,7 +333,7 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, 'Store', lambda *args: Store(None)), patch.object(
                 api.websocket_api, 'async_register_command', lambda _, handler: registered.append(handler), create=True):
             api.setup_room_api(self.hass)
-        self.assertEqual(registered, [api.robot_room_draft, api.check_lan_session, api.test_lan_rpc])
+        self.assertEqual(registered, [api.robot_room_draft, api.native_map_diagnostics, api.check_lan_session, api.test_lan_rpc])
 
     async def _publish_for_preflight(self, *, merge=False):
         from test_space_cleaning import api as space_api
@@ -418,6 +418,8 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
                                           'params':{'data':[3,1600,5050,1600,4950], 'need_retry':1}})
 
     async def _prepare_divide_test(self):
+        # Exercise the archived write machinery only in the offline fixture.
+        self.enterContext(patch.object(api, 'LIVE_DIVIDE_ENABLED', True))
         await self.test_native_divide_dry_run_uses_fresh_map_and_does_not_contact_writer()
         report = self.results[-1]
         self.assertEqual(len(report['divide_test_stamp']), 64)
