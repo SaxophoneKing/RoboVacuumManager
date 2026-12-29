@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.14 / build daa5cf1c95e9e91554e9
+// Vacuum Manager Room Editor 0.3.15 / build 5db320e04aa677f90ffd
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'daa5cf1c95e9e91554e9';
+const ROOM_BUILD = '5db320e04aa677f90ffd';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -138,6 +138,7 @@ const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
+  grid_detached_unresolved:'Grid preview blocked: at least one detached piece cannot be kept whole with its published Space',
   joined_crosses_outside_segment:'The joined stroke crosses floor outside the selected native segment',
   joined_touches_other_floor:'The joined stroke crosses a component that is not shared by both intended Spaces',
   joined_rounding_changes_components:'Rounding changes which connected floor components the joined stroke crosses',
@@ -179,6 +180,8 @@ const STROKE_STEPS = {
   joined_components:'checking which connected floor components the joined stroke crosses',
   joined_coverage:'verifying full floor coverage after joining the checked sides',
   published_side_grouping:'grouping the cut floor pieces by side',
+  published_grid:'checking the unrounded stroke against published floor-cell owners',
+  rounded_coverage:'verifying that the rounded cut covers the source floor exactly once',
   rounded_side_grouping:'grouping the floor pieces by side after rounding',
   scope_boundary:'checking that the stroke stays within the selected segment',
   published_split:'splitting the connected floor with the published stroke',
@@ -758,14 +761,18 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _trialDifferences(trial){
     const output=[];
-    const grid=trial.grid_comparison;
-    if(grid){
-      if(grid.status==='outside_scope')output.push('Grid equivalence is blocked: the stroke crosses the selected segment boundary.');
-      else if(grid.status==='equivalent')output.push('Grid-equivalent on the checked component: 0 changed floor-cell owners, 0 ambiguous centres, 0 affected partial cells. Exact boundary check still blocked.');
-      else if(grid.status==='unavailable')output.push('Floor-grid comparison unavailable. The exact boundary check remains blocked.');
-      else output.push(`Floor-grid comparison: ${grid.changed==null?'changed count unavailable':`${grid.changed} changed floor-cell owner(s)`}, `+
+    const evidence=[['Unrounded stroke',trial.published_grid_comparison],['Rounded stroke',trial.grid_comparison]];
+    for(const [caption,grid] of evidence){
+      if(!grid)continue;
+      if(grid.status==='outside_scope')output.push(`${caption}: grid equivalence blocked; the stroke crosses the selected segment boundary.`);
+      else if(grid.status==='equivalent')output.push(`${caption}: Grid-equivalent to published ownership on the checked floor: `+
+        '0 changed floor-cell owners, 0 ambiguous centres, 0 affected partial cells.'+
+        (!trial.grid_preview_verified&&caption==='Rounded stroke'?' Exact boundary check still blocked.':''));
+      else if(grid.status==='unavailable')output.push(`${caption}: floor-grid comparison unavailable. The exact boundary check remains blocked.`);
+      else output.push(`${caption}: ${grid.changed==null?'changed count unavailable':`${grid.changed} changed floor-cell owner(s)`}, `+
         `${grid.ambiguous} ambiguous centre(s), ${grid.partial==null?'partial-cell count unavailable':`${grid.partial} affected partial cell(s)`}.`);
     }
+    if(trial.grid_preview_verified)output.push('Grid-verified preview candidate. All detached pieces are kept whole with their published Space. Exact polygon equality is not asserted.');
     const ownership=trial.ownership_difference;
     if(ownership){
       if(ownership.status!=='measured')output.push('Published ownership disagreement could not be drawn unambiguously.');
@@ -796,12 +803,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
       (step?` Step: ${step}.`:'')+
       (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'')+
-      (trial.grid_comparison||trial.ownership_difference?` ${this._trialDifferences(trial)}`:'');
+      (trial.grid_comparison||trial.published_grid_comparison||trial.ownership_difference?` ${this._trialDifferences(trial)}`:'');
   }
   _drawNativeDifferences(trial,sketch){
     const legend=[];
-    const grid=trial.grid_comparison;
-    if(grid?.marks?.length){
+    for(const grid of [trial.published_grid_comparison,trial.grid_comparison])if(grid?.marks?.length){
       for(const mark of grid.marks){
         const color=mark.kind==='changed'?'#e11d48':'#f97316';
         const cell=svg('rect');
@@ -888,6 +894,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const kept=candidate?.detached_kept||0,unresolved=candidate?.detached_unresolved||0;
     const detached=kept+unresolved, joined=candidate?.trace?.checked_components||0;
     this.q('native-first').textContent=candidate?
+      (candidate.verification==='grid'?'Grid-verified preview candidate. ':'')+
       `${candidate.kind==='split'?'Divide':'Merge'} robot segment(s) ${candidate.segments.join(' + ')}. `+
       (candidate.completed.length?`${detached||joined>1?'Projected exact Spaces':'Would complete'}: ${candidate.completed.join(', ')}. `:'')+
       (joined>1?`One stroke across ${joined} connected floor components; two projected Space groups. `:'')+
@@ -899,7 +906,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (candidate.needs_followup_split?'This merge would prepare a later divide, not finish these Spaces. ':'')+
       'No matched segment is included. Geometry only; firmware acceptance is unverified.':
       report.status==='matches'?'No boundary edit needed.':
-      `No exact first edit found${diagnostic?.limited?' within the search limit':''}. Expand a segment to see its overlaps and rejected checks.`;
+      `No exact or grid-verified first preview found${diagnostic?.limited?' within the search limit':''}. Expand a segment to see its overlaps and rejected checks.`;
   }
   _renderNative(){
     this.q('native-sync').hidden=!this._data?.published_revision;

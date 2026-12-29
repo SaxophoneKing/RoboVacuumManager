@@ -6,14 +6,16 @@ from itertools import combinations
 from shapely import difference, intersection, union_all
 from shapely.errors import ShapelyError
 from shapely.geometry import LineString
-from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
 from .native_boundary_plan import (
     MAX_GRID_CHECKS, MAX_MERGE_TRIALS, MAX_TRIALS,
     _preview_lines, _same,
 )
-from .native_finite_cut import _crossed_floor, _same_floor, assess_joined_stroke, assess_stroke, finite_strokes, start_stroke_trace
+from .native_finite_cut import (
+    _covers_core_once, _crossed_floor, _same_floor, assess_joined_stroke, assess_stroke,
+    finite_strokes, start_stroke_trace,
+)
 from .room_coverage import _join, _polygons
 from .space_plan import GRID
 
@@ -34,11 +36,11 @@ class _Divide:
 
     @property
     def rank(self):
-        return not self.detached_unresolved, len(self.completed), self.checked_area
+        return not self.detached_unresolved, self.trace.get('verification') != 'grid', len(self.completed), self.checked_area
 
 
 def first_edit_review(target, native, fp, names):
-    """Find one geometrically exact, independent step on real IDs, even in a partial plan.
+    """Find an exact or grid-verified preview on real IDs, even in a partial plan.
 
     A split must add only a desired edge on the component being cut. Detached
     polygons are accounted for separately from the geometry of that cut. A
@@ -74,7 +76,7 @@ def first_edit_review(target, native, fp, names):
     def exact_groups(parts):
         return [k for k, part in parts.items() if _same(part, target[k])]
 
-    def account_for_detached(stroke, groups, connected_sides, detached):
+    def account_for_detached(stroke, groups, connected_sides, detached, published_stroke=None):
         """Model whole pieces by published ownership, never by the infinite cut line."""
         sides = [set(side) for side in groups]
         kept = [[], []]
@@ -82,8 +84,12 @@ def first_edit_review(target, native, fp, names):
         for piece, parts in detached:
             # A finite command may touch another piece, e.g. an island inside a
             # hole. Never claim this piece was left intact in the model.
-            if stroke.intersection(piece).difference(piece.boundary).length > GRID:
+            if _crossed_floor(piece, stroke).length > GRID or (
+                    published_stroke is not None and _crossed_floor(piece, published_stroke).length > GRID):
                 reasons['stroke_touches_detached'] += 1
+                continue
+            if published_stroke is not None and len(parts) != 1:
+                reasons['detached_owner_unresolved'] += 1
                 continue
             matches = [i for i, side in enumerate(sides) if parts and set(parts) <= side]
             if len(matches) != 1 or not _same(piece, union_all(list(parts.values()), grid_size=GRID)):
@@ -94,26 +100,35 @@ def first_edit_review(target, native, fp, names):
                      for core, carry in zip(connected_sides, kept, strict=True)]
         return projected, sum(map(len, kept)), reasons
 
-    def project_split(shape, pieces, groups, rounded, detached, checked_area, trace, rejected):
+    def project_split(shape, pieces, groups, rounded, detached, checked_area, trace, rejected, *, published_stroke=None):
         operation = 'detached_projection'
         try:
-            projected, kept, reasons = account_for_detached(rounded, groups, pieces, detached)
+            grid = trace.get('verification') == 'grid'
+            projected, kept, reasons = account_for_detached(rounded, groups, pieces, detached,
+                                                            published_stroke if grid else None)
             unresolved = sum(reasons.values())
+            if grid and unresolved:
+                trace.update(reason='grid_detached_unresolved', detached_unresolved=unresolved)
+                rejected(trace['reason'])
+                return None
             operation = 'projected_coverage'
-            if not unresolved and not _same_floor(shape, union_all(projected, grid_size=GRID)):
+            if not unresolved and not (_covers_core_once(shape, projected) if grid else
+                                       _same_floor(shape, union_all(projected, grid_size=GRID))):
                 trace.update(reason='incomplete_target', error_step=operation)
                 rejected('incomplete_target')
                 return None
             operation = 'whole_space_comparison'
-            completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
+            completed = [] if unresolved or grid else [side[0] for side, piece in zip(groups, projected, strict=True)
                                                if len(side) == 1 and _same_floor(piece, target[side[0]])]
         except ShapelyError:
             trace.update(reason='geometry_check_failed', error_step=operation)
             rejected('geometry_check_failed')
             return None
+        if grid:
+            trace.update(grid_preview_verified=True, detached_kept=kept)
         return _Divide(rounded, groups, completed, checked_area, kept, unresolved, trace), reasons
 
-    def find_split(shape, parts, rejected, traced=lambda _: None):
+    def find_split(shape, parts, rejected, traced=lambda _: None, *, allow_grid_preview=False):
         if len(parts) < 2:
             rejected('no_boundary_inside')
             return None
@@ -146,7 +161,7 @@ def first_edit_review(target, native, fp, names):
                     if outside is None:
                         outside = difference(fp.shape, shape, grid_size=GRID)
                     result = assess_joined_stroke(components, pieces_by_owner, sorted(parts), bridge, fp.frame,
-                                                  budget, trace, outside=outside)
+                                                  budget, trace, outside=outside, allow_grid_preview=allow_grid_preview)
                 except ShapelyError:
                     trace.update(reason='geometry_check_failed', error_step='joined_components')
                     result = None
@@ -161,7 +176,7 @@ def first_edit_review(target, native, fp, names):
                 detached = [(piece, owners) for k, (piece, owners) in enumerate(zip(components, pieces_by_owner, strict=True))
                             if k not in checked]
                 projected = project_split(shape, pieces, groups, rounded, detached,
-                                          sum(components[k].area for k in checked), trace, rejected)
+                                          sum(components[k].area for k in checked), trace, rejected, published_stroke=bridge)
                 if projected and (best is None or projected[0].rank > best[0].rank):
                     best = projected
                 if projected and len(projected[0].completed) == 2:
@@ -192,7 +207,8 @@ def first_edit_review(target, native, fp, names):
                 trace = start_stroke_trace(stroke)
                 trace['joined'] = joined
                 traced(trace)
-                result, _ = assess_stroke(core, core_parts, stroke, fp.frame, budget, trace=trace)
+                result, _ = assess_stroke(core, core_parts, stroke, fp.frame, budget, trace=trace,
+                                          allow_grid_preview=allow_grid_preview)
                 grid = trace.get('grid_comparison')
                 if result is not None or grid and grid['status'] == 'equivalent':
                     # A grid-equivalent result may not be described as such if
@@ -217,7 +233,8 @@ def first_edit_review(target, native, fp, names):
                     rejected(trace['reason'], trace['cell'])
                     continue
                 pieces, groups, rounded = result
-                projected = project_split(shape, pieces, groups, rounded, detached, core.area, trace, rejected)
+                projected = project_split(shape, pieces, groups, rounded, detached, core.area, trace, rejected,
+                                          published_stroke=stroke)
                 if projected and (best is None or projected[0].rank > best[0].rank):
                     best = projected
                 if projected and len(projected[0].completed) == 2:
@@ -246,13 +263,17 @@ def first_edit_review(target, native, fp, names):
     for seg, shape in native.items():
         if seg not in protected:
             found = find_split(shape, owners[seg], lambda reason, cell=None: record(seg, reason, cell),
-                               lambda trace: retain_trace(seg, trace))
+                               lambda trace: retain_trace(seg, trace), allow_grid_preview=True)
             if found:
-                candidates.append((not found.detached_unresolved, len(found.completed), 1, found.checked_area,
+                if found.trace.get('grid_preview_verified') and all(t is not found.trace for t in attempts[seg]):
+                    attempts[seg].append(found.trace)  # Keep one verified result beyond the rejection sample cap.
+                candidates.append((not found.detached_unresolved, found.trace.get('verification') != 'grid',
+                    len(found.completed), 1, found.checked_area,
                     {'kind': 'split', 'segments': [seg], 'groups': [[names[k] for k in side] for side in found.groups],
                      'completed': [names[k] for k in found.completed], 'lines': _preview_lines(found.seam),
                      'detached_kept': found.detached_kept, 'detached_unresolved': found.detached_unresolved,
-                     'checked_percent': round(100 * found.checked_area / shape.area, 1), 'trace': found.trace}))
+                     'checked_percent': round(100 * found.checked_area / shape.area, 1), 'trace': found.trace,
+                     'verification': found.trace.get('verification', 'exact')}))
 
     # Remove only an obsolete shared edge. A mixed merge is only useful if the
     # union exposes at least one exact published divider for a later split.
@@ -286,7 +307,7 @@ def first_edit_review(target, native, fp, names):
             record(b, reason)
             continue
         completed = exact_groups(parts) if len(parts) == 1 else []
-        candidates.append((True, len(completed), 0 if len(parts) == 1 else -1, 0, {'kind': 'merge', 'segments': [a, b],
+        candidates.append((True, True, len(completed), 0 if len(parts) == 1 else -1, 0, {'kind': 'merge', 'segments': [a, b],
             'groups': [[names[k] for k in parts]], 'completed': [names[k] for k in completed],
             'lines': _preview_lines(seam), 'needs_followup_split': len(parts) > 1}))
 
@@ -318,7 +339,7 @@ def first_edit_review(target, native, fp, names):
     if unlabeled.area:
         checks[None], cells[None] = Counter({'unsegmented': 1}), {}
         rows.append(row(None, unlabeled, overlaps(unlabeled)))
-    first = max(candidates, key=lambda item: item[:4])[4] if candidates else None
+    first = max(candidates, key=lambda item: item[:5])[5] if candidates else None
     if first and 'trace' in first:
         first['trace'] = display_trace(first['trace'])
     return {'segments': rows, 'candidate': first, 'limited': budget['limited']}

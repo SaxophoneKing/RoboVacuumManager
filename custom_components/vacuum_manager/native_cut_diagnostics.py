@@ -89,7 +89,8 @@ def compare_rounding(core, published, rounded, strokes, frame, budget, *, fixed_
                 row, col = int(row)+r0, int(col)+c0
                 marks.append({'kind':kind, 'row':row+1, 'column':col+1, 'x':col*pitch, 'y':row*pitch})
         result = {'status':status, 'compared':int(valid.sum()), 'changed':changed_count,
-                  'ambiguous':ambiguous_count, 'partial':partial_count, 'cell_size':pitch, 'marks':marks}
+                  'ambiguous':ambiguous_count, 'partial':partial_count, 'cell_size':pitch, 'marks':marks,
+                  'swapped':swap if comparable else None}
         if not comparable:
             result['reason'] = 'no_floor_cell'
         return result

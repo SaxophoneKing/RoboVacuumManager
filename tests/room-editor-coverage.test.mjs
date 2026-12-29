@@ -365,3 +365,20 @@ test('grid equivalence is diagnostic and changed-cell or ownership overlays stay
   assert.match(e.q('native-overlay-notice').textContent,/Kitchen → Dining: 1 map px²/);
   assert.match(e.q('native-overlay-notice').textContent,/Read-only preview/);
 });
+
+test('grid-verified preview labels both comparisons and never claims an exact projected Space',()=>{
+  const {e,calls}=draftEditor();
+  const grid={status:'equivalent',changed:0,ambiguous:0,partial:0,marks:[]};
+  const trace={joined:true,stage:'rounded',endpoints:[{x:1,y:2},{x:9,y:2}],span_count:3,piece_count:4,
+    published_grid_comparison:grid,grid_comparison:grid,grid_preview_verified:true};
+  const report={status:'blocked',first_edit:{segments:[],candidate:{kind:'split',segments:[3],verification:'grid',
+    groups:[['Kitchen'],['Dining Room']],completed:[],trace,detached_kept:2,checked_percent:98}}};
+  e._renderFirstEdit(report);
+  assert.match(e.q('native-first').textContent,/Grid-verified preview candidate.*Divide robot segment\(s\) 3/);
+  assert.match(e.q('native-first').textContent,/2 detached piece\(s\) kept whole/);
+  assert.doesNotMatch(e.q('native-first').textContent,/Projected exact Spaces/);
+  const text=e._trialSummary(trace);
+  assert.match(text,/Unrounded stroke: Grid-equivalent.*Rounded stroke: Grid-equivalent/);
+  assert.match(text,/Exact polygon equality is not asserted/);
+  assert.equal(calls.length,0);
+});
