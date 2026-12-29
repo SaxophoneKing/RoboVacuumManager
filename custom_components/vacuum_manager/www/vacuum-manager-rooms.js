@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.16 / build 37c1c6de5c01e8b47bec
+// Vacuum Manager Room Editor 0.3.17 / build f17565d421d84658748b
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '37c1c6de5c01e8b47bec';
+const ROOM_BUILD = 'f17565d421d84658748b';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
