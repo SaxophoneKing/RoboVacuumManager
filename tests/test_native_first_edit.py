@@ -410,3 +410,85 @@ class FirstEditTests(unittest.TestCase):
         polygon = [[(p['x'],p['y']) for p in ring] for ring in patch['polygons'][0]]
         self.assertTrue(Polygon(polygon[0], polygon[1:]).equals(overhang))
         self.assertNotIn('grid_comparison',trace)
+
+    def test_grid_preview_compares_unrounded_and_rounded_groupings_to_published_layout(self):
+        core = unary_union([box(0,0,40,8), box(0,0,8,24), box(16,0,24,24), box(32,0,40,24)])
+        # Small vector sliver on one of the three cut spans. The long finite
+        # stroke passes all three without changing any robot floor-cell owner.
+        dining = core.intersection(box(0,0,40,16)).union(box(16,16,24,16.000008))
+        patches = box(0,30,4,34).union(box(44,12,48,20))
+        bedroom = box(52,0,60,12)
+        areas = {'dining':dining, 'kitchen':core.difference(dining).union(patches), 'bedroom':bedroom}
+        native = {1:bedroom, 3:core.union(patches)}
+        before = {key:shape.wkb for key, shape in native.items()}
+        report = review.first_edit_review(*fixture(areas, native))
+        self.assertEqual({key:shape.wkb for key, shape in native.items()}, before)
+        c = report['candidate']
+        self.assertIsNotNone(c, report)
+        self.assertEqual((c['segments'], c['verification'], c['completed']), ([3], 'grid', []))
+        self.assertCountEqual(c['groups'], [['Kitchen'], ['Dining']])
+        self.assertEqual((c['detached_kept'],c['detached_unresolved']), (2,0))
+        self.assertTrue(report['segments'][0]['protected'])
+        self.assertEqual(report['segments'][0]['attempts'], [])
+        self.assertTrue(c['trace']['grid_preview_verified'])
+        self.assertEqual(c['trace']['piece_count'], 4)
+        self.assertEqual(c['trace']['ownership_difference']['status'], 'measured')
+        for key in ('published_grid_comparison', 'grid_comparison'):
+            g = c['trace'][key]
+            self.assertEqual((g['status'],g['changed'],g['ambiguous'],g['partial']), ('equivalent',0,0,0))
+
+    def test_grid_preview_blocks_rounding_that_lands_on_a_floor_cell_centre(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = box(0,0,24,24)
+        x = 10.016
+        owners, _, fp, _ = fixture({'a':box(0,0,x,24), 'b':box(x,0,24,24)}, {})
+        result, trace = finite.assess_stroke(core, owners, LineString([(x,0),(x,24)]), fp.frame, {'grid':1000},
+                                             allow_grid_preview=True)
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'],'rounding_moves_boundary')
+        self.assertEqual(trace['grid_comparison']['status'],'ambiguous')
+        self.assertEqual(trace['grid_comparison']['ambiguous'],6)
+        self.assertNotIn('verification',trace)
+
+    def test_grid_preview_requires_detached_floor_to_keep_one_published_owner(self):
+        core = box(0,0,24,24)
+        detached = box(0,32,16,44)
+        areas = {'a':box(0,0,8.016,24).union(box(0,32,4,44)),
+                 'b':box(8.016,0,24,24).union(box(4,32,16,44))}
+        report = review.first_edit_review(*fixture(areas, {3:core.union(detached)}))
+        traces = report['segments'][0]['attempts']
+        trace = next(t for t in traces if t['reason'] == 'grid_detached_unresolved')
+        self.assertEqual(trace['detached_unresolved'],1)
+        self.assertEqual(trace['grid_comparison']['status'],'equivalent')
+        self.assertNotIn('grid_preview_verified',trace)
+        self.assertFalse(report['candidate'] and report['candidate'].get('verification') == 'grid')
+
+    def test_unrounded_grid_ownership_change_blocks_preview_before_rounding(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = box(0,0,24,24)
+        owners, _, fp, _ = fixture({'a':box(0,0,9.98,24), 'b':box(9.98,0,24,24)}, {})
+        result, trace = finite.assess_stroke(core, owners, LineString([(12,0),(12,24)]), fp.frame, {'grid':1000},
+                                             allow_grid_preview=True)
+        self.assertIsNone(result)
+        self.assertEqual((trace['stage'],trace['reason']), ('published','crosses_area'))
+        self.assertEqual(trace['published_grid_comparison']['changed'], 6)
+        self.assertNotIn('grid_comparison',trace)
+
+    def test_joined_grid_preview_verifies_each_connected_component_independently(self):
+        a, b = box(0,0,8,24), box(12,0,20,24)
+        core = a.union(b)
+        x = 12.016
+        bottom = core.intersection(box(0,x,20,24))
+        island = box(28,8,32,16)
+        areas = {'kitchen':bottom.union(island), 'dining':core.difference(bottom)}
+        report = review.first_edit_review(*fixture(areas, {3:core.union(island)}))
+        candidate = report['candidate']
+        self.assertEqual((candidate['verification'], candidate['detached_kept']), ('grid',1))
+        trace = candidate['trace']
+        self.assertTrue(trace['joined'])
+        self.assertEqual((trace['checked_components'],trace['grid_components']), (2,2))
+        self.assertTrue(trace['grid_preview_verified'])
+        self.assertGreater(trace['published_grid_comparison']['compared'], 0)
+        self.assertEqual(trace['grid_comparison']['changed'],0)

@@ -190,8 +190,40 @@ def _clip_crossings(core, stroke, trace):
         trace.update(crossings=[], span_count=None, crossings_unavailable=True)
 
 
-def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False):
-    """Return the exact divide or a trace with the stage that stopped it."""
+def _covers_core_once(core, sides):
+    left, right = (set_precision(piece, GRID) for piece in sides)
+    return left.relate_pattern(right, 'F********') and _same_floor(core, _union(sides))
+
+
+def _reference_sides(owners, groups):
+    return [_union([owners[k] for k in group]) for group in groups]
+
+
+def _grid_reference(core, desired, owners, groups, stroke, frame, budget):
+    """Recover a published label order only when all scoped floor cells agree."""
+    choices = [groups] if groups is not None else []
+    if len(owners) == 2:
+        first, second = sorted(owners)
+        for pair in ([[first], [second]], [[second], [first]]):
+            if pair not in choices:
+                choices.append(pair)
+    best = None
+    for choice in choices:
+        reference = _reference_sides(owners, choice)
+        if not _covers_core_once(core, reference):
+            continue
+        check = compare_rounding(core, reference, desired, (stroke,), frame, budget, fixed_order=True)
+        if check['status'] == 'equivalent':
+            return choice, reference, check
+        changed = check.get('changed')
+        rank = (changed is None, changed if changed is not None else 0)
+        if best is None or rank < best[0]:
+            best = rank, check
+    return None, None, best[1] if best else {'status':'unavailable', 'reason':'grid_alignment'}
+
+
+def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False, allow_grid_preview=False):
+    """Assess an exact divide or an explicitly enabled read-only grid preview."""
     if trace is None:
         trace = start_stroke_trace(stroke)
 
@@ -212,21 +244,30 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
             return reject('ambiguous_floor_side')
         desired, published_counts = sides
         operation = 'published_coverage'
-        left, right = (set_precision(piece, GRID) for piece in desired)
-        if not left.relate_pattern(right, 'F********') or not _same_floor(core, _union(desired)):
+        if not _covers_core_once(core, desired):
             return reject('incomplete_target')
         operation = 'published_ownership'
         groups = None
+        reference = None
+        matches = False
         try:
             groups = _published_groups(desired, owners)
-            matches = groups is not None and all(_same_floor(piece, _union([owners[k] for k in group]))
-                                                 for piece, group in zip(desired, groups, strict=True))
+            if groups is not None:
+                reference = _reference_sides(owners, groups)
+                matches = all(_same_floor(piece, wanted) for piece, wanted in zip(desired, reference, strict=True))
         except ShapelyError:
-            trace['ownership_difference'] = ownership_difference(desired, owners, groups)
-            raise
+            if not allow_grid_preview:
+                trace['ownership_difference'] = ownership_difference(desired, owners, groups)
+                raise
         if not matches:
             trace['ownership_difference'] = ownership_difference(desired, owners, groups)
-            return reject('crosses_area')
+            if not allow_grid_preview:
+                return reject('crosses_area')
+            operation = 'published_grid'
+            groups, reference, check = _grid_reference(core, desired, owners, groups, stroke, frame, budget)
+            trace['published_grid_comparison'] = check
+            if groups is None:
+                return reject('crosses_area')
         trace.update(published_groups=groups, published_side_piece_counts=published_counts)
         operation = 'round_endpoints'
         rounded = _rounded_stroke(stroke, frame)
@@ -247,12 +288,31 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
         actual, rounded_counts = sides
         operation = 'rounded_comparison'
         permutations = range(1) if require_sides else range(2)
-        match = next((i for i in permutations if _same_floor(desired[i], actual[0]) and
-                      _same_floor(desired[1-i], actual[1])), None)
-        if match is None:
-            trace['grid_comparison'] = compare_rounding(core, desired, actual, (stroke, rounded), frame,
+        try:
+            match = next((i for i in permutations if _same_floor(desired[i], actual[0]) and
+                          _same_floor(desired[1-i], actual[1])), None)
+        except ShapelyError:
+            if not allow_grid_preview:
+                raise
+            match = None
+        if match is None or not matches:
+            trace['grid_comparison'] = compare_rounding(core, reference, actual, (stroke, rounded), frame,
                                                         budget, fixed_order=require_sides)
-            return reject('rounding_moves_boundary')
+            if not (allow_grid_preview and trace['grid_comparison']['status'] == 'equivalent'):
+                return reject('rounding_moves_boundary')
+            operation = 'published_grid'
+            published_grid = trace.get('published_grid_comparison')
+            if published_grid is None:
+                published_grid = compare_rounding(core, reference, desired, (stroke,), frame, budget, fixed_order=True)
+                trace['published_grid_comparison'] = published_grid
+            if published_grid['status'] != 'equivalent':
+                return reject('rounding_moves_boundary')
+            operation = 'rounded_coverage'
+            if not _covers_core_once(core, actual):
+                return reject('incomplete_target')
+            swap = int(trace['grid_comparison']['swapped'])
+            trace.update(verification='grid', side_piece_counts=[rounded_counts[swap], rounded_counts[1-swap]])
+            return ([actual[swap], actual[1-swap]], groups, rounded), trace
         trace['side_piece_counts'] = [rounded_counts[match], rounded_counts[1-match]]
         operation = 'floor_grid'
         reason, cell = _grid_check(core, desired, (stroke, rounded), frame, budget)
@@ -264,7 +324,7 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
     return (desired, groups, rounded), trace
 
 
-def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, trace, *, outside):
+def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, trace, *, outside, allow_grid_preview=False):
     """Use one literal stroke for aligned spans on separate connected pieces.
 
     Only the two intended Spaces may occupy crossed components. Each checked
@@ -301,17 +361,21 @@ def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, 
         total = {key: 0 for key in owner_keys}
         published_total = total.copy()
         orientation = None
+        grid_checks = []
         for n, i in enumerate(checked, 1):
-            outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget, require_sides=True)
+            outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget, require_sides=True,
+                                             allow_grid_preview=allow_grid_preview)
             if outcome is None:
                 trace.update({k: subtrace[k] for k in ('stage','endpoints','piece_count','reason','cell')})
                 for key in ('error_step','published_piece_count','published_groups','published_side_piece_counts',
-                            'grid_comparison','ownership_difference'):
+                            'published_grid_comparison','grid_comparison','ownership_difference'):
                     if key in subtrace:
                         trace[key] = subtrace[key]
                 trace['failed_component'] = n
                 _clip_crossings(touched, rounded if trace['stage'] == 'rounded' else stroke, trace)
                 return None
+            if subtrace.get('verification') == 'grid':
+                grid_checks.append((subtrace['published_grid_comparison'], subtrace['grid_comparison']))
             pieces, groups, _ = outcome
             keys = [side[0] for side in groups]
             if orientation is not None and keys != orientation:
@@ -331,6 +395,12 @@ def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, 
                      published_groups=[[key] for key in owner_keys],
                      published_side_piece_counts=[published_total[key] for key in owner_keys],
                      side_piece_counts=[total[key] for key in owner_keys])
+        if grid_checks:
+            def aggregate(index):
+                return {'status':'equivalent', 'changed':0, 'ambiguous':0, 'partial':0, 'marks':[],
+                        'compared':sum(pair[index]['compared'] for pair in grid_checks)}
+            trace.update(verification='grid', grid_components=len(grid_checks),
+                         published_grid_comparison=aggregate(0), grid_comparison=aggregate(1))
         _clip_crossings(touched, rounded, trace)
         return pieces, [[key] for key in owner_keys], rounded, checked
     except ShapelyError:
