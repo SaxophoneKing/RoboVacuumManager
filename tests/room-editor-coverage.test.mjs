@@ -264,3 +264,21 @@ test('first-edit report explains protected segments and rejected cuts without is
   assert.equal(e.q('native-show-line').hidden,true);
   assert.equal(e.q('sketch').children.some(el=>el.attributes.stroke==='#ffcc40'),false);
 });
+
+test('detached-floor preview distinguishes projected ownership from unresolved floor',()=>{
+  const {e}=draftEditor();
+  const candidate={kind:'split',segments:[3],completed:['Dining','Kitchen'],groups:[['Dining'],['Kitchen']],
+    lines:[],detached_kept:8,detached_unresolved:0,checked_percent:96.5};
+  const report={status:'blocked',first_edit:{segments:[],candidate}};
+  e._renderFirstEdit(report);
+  const text=()=>e.q('native-first').textContent;
+  assert.match(text(),/Projected exact Spaces: Dining, Kitchen/);
+  assert.match(text(),/96.5% of the segment/);
+  assert.match(text(),/8 detached piece\(s\) kept whole/);
+  assert.match(text(),/would need robot-map read-back/);
+  Object.assign(candidate,{completed:[],detached_kept:7,detached_unresolved:1});
+  e._renderFirstEdit(report);
+  assert.match(text(),/1 detached piece\(s\) have unresolved native ownership/);
+  assert.match(text(),/no exact whole-Space match is claimed/);
+  assert.doesNotMatch(text(),/Projected exact Spaces|Would complete/);
+});

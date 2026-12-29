@@ -10,7 +10,11 @@ const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
-  detached_floor:'The segment or proposed result contains disconnected floor pieces',
+  detached_floor:'This merge would involve disconnected floor pieces and was not modeled',
+  detached_owner_unresolved:'A detached piece could not be assigned to one output from published ownership alone',
+  stroke_touches_detached:'The finite stroke also touches detached floor; that piece is not verified',
+  no_divider_within_component:'No published divider crosses a connected piece of this segment',
+  component_search_limit:'The connected-component search reached its limit',
   no_boundary_inside:'No published divider lies inside this segment',
   no_adjacent_unmatched:'No adjacent unmatched segment shares an edge',
   no_straight_transition:'No straight published transition was found inside this segment',
@@ -616,9 +620,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       details.append(entries);row.append(details);segments.append(row);
     }
+    const kept=candidate?.detached_kept||0,unresolved=candidate?.detached_unresolved||0;
+    const detached=kept+unresolved;
     this.q('native-first').textContent=candidate?
       `${candidate.kind==='split'?'Divide':'Merge'} robot segment(s) ${candidate.segments.join(' + ')}. `+
-      (candidate.completed.length?`Would complete: ${candidate.completed.join(', ')}. `:'')+
+      (candidate.completed.length?`${detached?'Projected exact Spaces':'Would complete'}: ${candidate.completed.join(', ')}. `:'')+
+      (detached?`The divider was checked on one connected piece (${candidate.checked_percent}% of the segment). `+
+        `${kept} detached piece(s) kept whole in the preview. `:'')+
+      (unresolved?`${unresolved} detached piece(s) have unresolved native ownership. Connected-floor preview only; no exact whole-Space match is claimed. `:
+        kept?'Detached piece ownership is modeled from the published layout and would need robot-map read-back. ':'')+
       `Affected Spaces: ${candidate.groups.map(names=>names.join(' + ')).join(' / ')}. `+
       (candidate.needs_followup_split?'This merge would prepare a later divide, not finish these Spaces. ':'')+
       'No matched segment is included. Geometry only; firmware acceptance is unverified.':
