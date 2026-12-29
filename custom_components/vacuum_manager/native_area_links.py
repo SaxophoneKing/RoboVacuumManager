@@ -4,6 +4,7 @@ from hashlib import sha256
 
 from shapely import intersection, normalize
 
+from .native_boundary_plan import plan_boundaries
 from .room_coverage import _join, _polygons
 from .room_layout import MAX_VERTICES, shape_of, shape_rings
 from .room_operations import describe, request_regions
@@ -22,7 +23,7 @@ def _outline_key(shape):
     return sha256(normalize(shape).wkb).hexdigest()
 
 
-def inspect_links(snapshot, layout, areas, floors, publication):
+def inspect_links(snapshot, layout, areas, floors, publication, include_plan=False):
     """Inspect the current cached map. IDs are observations, not permanent bindings."""
     native = _native(snapshot)
     remaining = MAX_VERTICES
@@ -36,6 +37,7 @@ def inspect_links(snapshot, layout, areas, floors, publication):
         segments.append({'id': key, 'outline_key': _outline_key(shape), 'polygons': polygons if fits else []})
 
     links = []
+    plan = None
     if publication == 'current':
         try:
             spaces = effective_spaces(snapshot['footprint'], layout, areas, floors)
@@ -54,7 +56,9 @@ def inspect_links(snapshot, layout, areas, floors, publication):
                         continue
                     phrases.append(f'Vacuum the {label}')
                 links.append({'area_id': key, 'name': name, 'segments': ids, 'phrases': phrases})
-    return {'segments': segments, 'links': links, 'publication': publication}
+            if include_plan:
+                plan = plan_boundaries(spaces, native, snapshot['footprint'], {key: names[0] for key, names in catalog.items()})
+    return {'segments': segments, 'links': links, 'publication': publication, 'boundary_plan': plan}
 
 
 def adopt_outline(snapshot, msg, areas, floors, retain_empty):

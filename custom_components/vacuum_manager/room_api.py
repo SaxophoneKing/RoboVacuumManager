@@ -223,7 +223,8 @@ async def get_room_layout(hass, connection, msg):
     connection.send_result(msg["id"], result)
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/native_links"})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/room_layout/native_links",
+                                  vol.Optional("plan_boundaries", default=False): bool})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def get_native_links(hass, connection, msg):
@@ -245,7 +246,8 @@ async def get_native_links(hass, connection, msg):
             else:
                 status = "current"
             areas, floors = _choices(hass)
-            result = await hass.async_add_executor_job(inspect_links, snap, layout, areas, floors, status)
+            result = await hass.async_add_executor_job(inspect_links, snap, layout, areas, floors, status,
+                                                       msg.get("plan_boundaries", False))
             _source(hass, snap)
             result.update(footprint=fp.identity, signature=snap["context"]["signature"],
                           revision=layout.get("revision", 0), writer_available=callable(hass.data.get(WRITER_KEY)))

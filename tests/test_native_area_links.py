@@ -38,8 +38,8 @@ class NativeAreaLinksTests(unittest.IsolatedAsyncioTestCase):
     async def job(func, *args):
         return func(*args)
 
-    async def inspect(self):
-        await api.get_native_links(self.hass, self.conn, {'id': 1})
+    async def inspect(self, plan=False):
+        await api.get_native_links(self.hass, self.conn, {'id': 1, 'plan_boundaries': plan})
         self.assertFalse(self.errors)
         self.assertFalse(self.store.writes)
         return self.results[-1]
@@ -107,3 +107,13 @@ class NativeAreaLinksTests(unittest.IsolatedAsyncioTestCase):
         report = await self.inspect()
         self.assertEqual(report['publication'], 'unconfirmed')
         self.assertEqual(report['links'], [])
+
+    async def test_read_only_preview_compares_published_geometry_without_any_writes(self):
+        self.assertIsNone((await self.inspect())['boundary_plan'])
+        result = (await self.inspect(plan=True))['boundary_plan']
+        self.assertEqual(result['status'], 'planned')
+        self.assertEqual(result['steps'][0]['groups'], [['Dining']])
+        self.assertEqual(result['steps'][0]['kind'], 'merge')
+        self.assertEqual(self.store.old, self.layout)
+        self.store.old = {**self.layout, 'signature': 'from-another-frame'}
+        self.assertIsNone((await self.inspect(plan=True))['boundary_plan'])
