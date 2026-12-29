@@ -1,5 +1,6 @@
 """Test the diagnostic handler and real V1 geometry without hardware or HA writes."""
 from asyncio import Lock, sleep
+from base64 import b64decode
 from copy import deepcopy
 from types import SimpleNamespace as S
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from shapely.geometry import box
 
 from test_room_publish_api import Store, api
+from vm_adapter_test.room_layout import shape_of
 from test_roborock_coverage_adapter import content, fixture_cache
 
 
@@ -48,17 +50,23 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def read(self, build=api.BUILD_ID):
         await api.native_map_diagnostics(self.hass, self.conn, {'id': 5, 'build_id': build})
 
+    def region(self, key, area, x0, x1):
+        return {'id': key, 'area_id': area, 'polygons': api.shape_rings(box(x0, 0, x1, 4))}
+
     async def test_after_write_footprint_differs_but_reports_detached_piece_and_keeps_stores(self):
         original = await api._snapshot(self.hass, *self.binding)
         before_fp = original['footprint']
-        self.draft.old = {'signature': original['context']['signature'], 'footprint': before_fp.identity, 'revision': 3}
-        self.published.old = {**self.draft.old, 'revision': 9, 'schema': 3, 'size': [20, 4],
+        self.draft.old = {'signature': original['context']['signature'], 'footprint': before_fp.identity, 'revision': 3,
+                          'new_rooms': [{'id': 'planned', 'name': 'Hall', 'floor_id': None}],
+                          'regions': [self.region('k', 'kitchen', 0, 10), self.region('p', 'planned', 9, 11),
+                                      self.region('m', 'removed', 9.5, 10.5), self.region('u', None, 16, 20)]}
+        self.published.old = {**{k: self.draft.old[k] for k in ('signature', 'footprint')},
+                              'revision': 9, 'schema': 3, 'size': [20, 4],
                               'space_calibration': 'calibration', 'native_sync': 'unconfirmed',
                               api.TEST_KEY: {'state': 'complete', 'status': 'accepted', 'segment': 3,
                                              'send_attempts': 1, 'retry_ack_seen': True,
                                              'readback': {'state': 'map_changed'}},
-                              'regions': [{'id': key, 'area_id': key, 'polygons': api.shape_rings(shape)}
-                                          for key, shape in [('kitchen', box(0,0,12,4)), ('dining', box(12,0,20,4))]]}
+                              'regions': [self.region('k', 'kitchen', 0, 12), self.region('d', 'dining', 12, 20)]}
         before_stores = deepcopy((self.draft.old, self.published.old))
         await self.read()
         self.assertFalse(self.errors)
@@ -79,6 +87,33 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ids[8]['area_px2'])
         self.assertEqual(report['divide_receipt']['readback'], 'map_changed')
         self.assertTrue(report['divide_receipt']['unconfirmed'])
+        preview = report['recovery']
+        self.assertEqual(b64decode(preview['image']), self.current.image_content)
+        refs = preview['references']
+        draft, published = refs['draft'], refs['published']
+        self.assertEqual((draft['state'], published['state']), ('ready', 'ready'))
+        self.assertEqual((draft['revision'], published['revision']), (3, 9))
+        self.assertEqual([(r['assignment'], r['name']) for r in draft['rooms']],
+                         [('area', 'Kitchen'), ('pending', 'Hall'), ('missing', 'removed'), ('unassigned', None)])
+        self.assertEqual([r['name'] for r in published['rooms']], ['Kitchen', 'Dining'])
+        self.assertEqual(draft['rooms'][0]['polygons'], self.draft.old['regions'][0]['polygons'])
+        for key, expected in [('gaps', box(11, 0, 16, 4)), ('overlaps', box(9, 0, 10.5, 4)),
+                              ('outside', box(4, 0, 8, 4))]:
+            mask = draft[key]
+            self.assertEqual(mask['px2'], expected.area)
+            self.assertTrue(shape_of({'polygons': mask['polygons']}, [20, 4])[0].equals(expected))
+        self.assertEqual(published['gaps'], {'px2': 0, 'polygons': []})
+        self.assertEqual(published['overlaps'], {'px2': 0, 'polygons': []})
+        choices = preview['native_intersections']['choices']
+        kitchen = next(row for row in choices if row['segment'] == 4 and row['area_name'] == 'Kitchen')
+        self.assertEqual(kitchen['px2'], 16)
+        self.assertTrue(shape_of({'polygons': kitchen['polygons']}, [20, 4])[0].equals(box(0, 0, 4, 4)))
+        await api.robot_room_draft(self.hass, self.conn, {'id': 6, 'action': 'get'})
+        editable = self.results[-1]
+        self.assertTrue(editable['stale'])
+        self.assertEqual(editable['regions'], [])  # Recovery data is never loaded as an editable draft.
+        self.assertEqual(editable[api.TEST_KEY]['readback']['state'], 'map_changed')
+        self.assertFalse(editable['live_divide_enabled'])
         self.assertEqual((self.draft.old, self.published.old), before_stores)
         self.assertFalse(self.draft.writes or self.published.writes)
         self.home.refresh.assert_awaited_once()
@@ -91,7 +126,34 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         report, = self.results
         self.assertEqual(report['comparison']['published_frame'], 'differs')
         self.assertEqual(report['overlap_status'], 'frame_not_verified')
+        self.assertEqual(report['recovery']['references']['published']['state'], 'frame_not_verified')
+        self.assertIsNone(report['recovery']['image'])
         self.assertEqual([r['id'] for r in report['segments']], [3,4,8])
+
+    async def test_each_reference_is_gated_independently_on_its_binding(self):
+        before = await api._snapshot(self.hass, *self.binding)
+        signature = before['context']['signature']
+        self.draft.old = {'signature': signature, 'revision': 3, 'regions': [self.region('k', 'kitchen', 0, 20)]}
+        self.published.old = {**self.draft.old, 'schema': 3, 'size': [20, 4], 'space_calibration': 'changed'}
+        await self.read()
+        self.assertFalse(self.errors)
+        preview = self.results[-1]['recovery']
+        refs = preview['references']
+        self.assertEqual(refs['draft']['state'], 'ready')
+        self.assertEqual(refs['published']['state'], 'frame_not_verified')
+        self.assertNotIn('rooms', refs['published'])
+        self.assertEqual(preview['native_intersections']['choices'], [])
+        self.assertIsNotNone(preview['image'])
+
+    async def test_bad_saved_geometry_does_not_hide_diagnostics(self):
+        original = await api._snapshot(self.hass, *self.binding)
+        self.draft.old = {'signature': original['context']['signature'], 'revision': 3, 'regions': [self.region('k', 'kitchen', 0, 21)]}
+        await self.read()
+        self.assertFalse(self.errors)
+        report, = self.results
+        self.assertEqual(report['recovery']['references']['draft']['state'], 'unavailable')
+        self.assertIsNone(report['recovery']['image'])
+        self.assertTrue(report['segments'])
 
     async def test_no_saved_layout_or_discovery_still_reports_verified_cache(self):
         self.home._discovery_completed = False

@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.21 / build 46fdb7eb16ad74651399
+// Vacuum Manager Room Editor 0.3.22 / build df3bf5379ecae8ecd3bb
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '46fdb7eb16ad74651399';
+const ROOM_BUILD = 'df3bf5379ecae8ecd3bb';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -227,7 +227,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         .inspector,.row{padding:8px;border:1px solid var(--divider-color);border-radius:7px;margin-bottom:6px}
         .row[data-selected=true]{border-color:var(--primary-color)}
         .row button{display:flex;align-items:center;gap:8px} .swatch{width:1em;height:1em;border-radius:3px;display:inline-block}
-        .row select{max-width:100%}
+        .row select,#recovery-preview select{max-width:100%}
         #status[data-error=true],#native-diag-status[data-error=true],#native-check-status[data-error=true]{color:var(--error-color)}
         .muted{color:var(--secondary-text-color)}
         dialog{max-width:min(440px,85vw);background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:12px;padding:20px}
@@ -286,6 +286,25 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <p id="native-diag-map"></p>
             <h3>Saved references</h3><ul id="native-diag-comparison"></ul>
             <p id="native-diag-receipt"></p>
+            <section aria-labelledby="recovery-heading">
+              <h3 id="recovery-heading">Saved layout recovery preview</h3>
+              <p>Read-only snapshot. This does not restore a draft, publish, or verify the Divide.</p>
+              <ul id="recovery-references"></ul>
+              <p id="recovery-status" role="status" aria-live="polite"></p>
+              <div id="recovery-preview" hidden>
+                <div class="tools">
+                  <label for="recovery-reference">Saved reference</label><select id="recovery-reference"></select>
+                  <label id="recovery-native-label" for="recovery-native">Native overlap</label>
+                  <select id="recovery-native" aria-describedby="recovery-native-detail"></select>
+                </div>
+                <p id="recovery-coverage" role="status" aria-live="polite"></p>
+                <p id="recovery-native-detail" class="muted"></p>
+                <svg id="recovery-map" role="img" aria-label="Saved room outlines and floor coverage differences on the diagnostic map snapshot" viewBox="0 0 1 1">
+                  <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
+                </svg>
+                <h4>Saved Area assignments</h4><ol id="recovery-areas"></ol>
+              </div>
+            </section>
             <h3>Native segments and room names</h3><p id="native-diag-overlap" class="muted"></p>
             <ul id="native-diag-segments"></ul>
           </div>
@@ -339,7 +358,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._nativeDiagRun=null;this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
+    this._nativeDiagRun=null;this.q('native-diag-report').hidden=true;this._clearRecovery();
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
@@ -347,6 +367,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _bindRobot(){
     this.q('native-check').onclick=()=>this._checkNative();
     this.q('native-diag-read').onclick=()=>this._readNativeDiagnostics();
+    this.q('recovery-reference').onchange=()=>this._renderRecovery(true);
+    this.q('recovery-native').onchange=()=>this._renderRecovery();
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
     this.q('native-divide-test').onclick=()=>void this._testNativeDivide();
@@ -434,7 +456,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       this.mode=null;this.points=[];this.pending=null;
       this._setStatus(source.unresolved?'Some floor cells are unclassified. Wait for a complete cached map, then refresh.':
         retain?'Unsaved edits kept against the same map and saved revision.':
-        data.stale?'Your saved draft belongs to a different map or footprint. It has not changed. Start a fresh draft or restore the matching map.':
+        data.stale?'The saved draft no longer matches the map or footprint. It has not changed. Open Native Map Diagnostics to inspect the saved outlines and Area assignments.':
         data.revision?'Reopened the saved robot-map draft. Select a zone on the map or in the list.':
         'Select Start from robot map to bring in the robot’s current zones.',Boolean(source.unresolved||data.stale));
     }catch(err){
@@ -647,10 +669,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _label(polygons,label,layer,ratio){
     const ring=polygons[0]?.[0];if(!ring?.length)return;
-    const span=Math.min(...this._size),center=ring.length<1600?roomLabelPoint(ring):ring[0],text=svg('text');
+    const center=ring.length<1600?roomLabelPoint(ring):ring[0];
+    layer.append(this._mapLabel(center,label,Math.min(...this._size),ratio));
+  }
+  _mapLabel(center,label,span,ratio){
+    const text=svg('text');
     for(const [k,v] of Object.entries({x:center.x,y:center.y,'font-size':span*ratio,fill:'white',stroke:'#202020',
       'stroke-width':span*.005,'paint-order':'stroke','text-anchor':'middle','pointer-events':'none'}))text.setAttribute(k,v);
-    text.textContent=label;layer.append(text);
+    text.textContent=label;return text;
   }
   _surfaceLine(points,color,width,dashed,id){
     const line=svg('polyline');
@@ -791,7 +817,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   async _readNativeDiagnostics(){
     if(!this._hass?.user?.is_admin||this._nativeDiagRun)return;
     const run=this._nativeDiagRun={};
-    this.q('native-diag-report').hidden=true;
+    this.q('native-diag-report').hidden=true;this._clearRecovery();
     const status=(text,error=false)=>this._nativeStatus('native-diag-status',text,error);
     status('Reading the active Roborock map and room table. No changes will be sent.');
     this._renderNativeDiagnostics();
@@ -803,6 +829,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       this._showNativeDiagnostics(report);
       status(report.freshness==='refreshed'?'Read complete. Core refreshed the active map and room table.':
         `Cached result only. ${report.warning||'A fresh read was not confirmed.'}`);
+      await this._showRecovery(report,run);
     }catch(err){
       if(this._nativeDiagRun===run)status(err?.message||'Native map diagnostics could not return a report.',true);
     }finally{
@@ -856,6 +883,92 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
     }
     this.q('native-diag-report').hidden=false;
+  }
+  _clearRecovery(){
+    if(this._recoveryUrl)URL.revokeObjectURL(this._recoveryUrl);
+    this._recoveryUrl=null;this._recovery=null;
+    this.q('recovery-preview').hidden=true;
+    this.q('recovery-references').replaceChildren();
+    this.q('recovery-layers').replaceChildren();
+    this.q('recovery-areas').replaceChildren();
+    this.q('recovery-map').querySelector('image').removeAttribute('href');
+    this.q('recovery-status').textContent='';
+  }
+  async _showRecovery(report,run){
+    const recovery=report.recovery;
+    if(!recovery)return;
+    const state={ready:'frame verified',not_saved:'no saved reference',frame_not_verified:'map frame or binding not verified; no overlay',
+      no_outlines:'no saved outlines',too_complex:'outlines exceed preview limits',unavailable:'could not read the saved outlines'};
+    const statuses=this.q('recovery-references'),refs=[];
+    for(const [key,label] of [['published','Published layout'],['draft','Saved draft']]){
+      const ref=recovery.references[key],item=document.createElement('li');
+      const title=`${label}${ref.revision==null?'':` ${ref.revision}`}`;
+      const footprint={match:'matches',differs:'differs',not_recorded:'not recorded'}[ref.footprint];
+      item.textContent=`${title}: ${state[ref.state]||'unavailable'}${footprint?`; footprint ${footprint}`:''}.`;
+      statuses.append(item);
+      if(ref.state==='ready')refs.push(option(key,title));
+    }
+    if(!refs.length)return;
+    const status=this.q('recovery-status');
+    status.textContent='Loading the matching diagnostic map image…';
+    let url;
+    try{
+      const bytes=Uint8Array.from(atob(recovery.image),c=>c.charCodeAt(0));
+      url=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+      const probe=new Image();probe.src=url;await probe.decode();
+      if(this._nativeDiagRun!==run||!this._hass?.user?.is_admin)return;
+      const size=[probe.naturalWidth,probe.naturalHeight];
+      if(!matchesSize(report.size,size)||!size.every(n=>n>0&&n<=20000))throw new Error('The preview image does not match the diagnostic map dimensions.');
+      const map=this.q('recovery-map'),image=map.querySelector('image');
+      map.setAttribute('viewBox',`0 0 ${size.join(' ')}`);
+      image.setAttribute('width',size[0]);image.setAttribute('height',size[1]);image.setAttribute('href',url);
+      this._recovery={...recovery,size};
+      const select=this.q('recovery-reference');select.replaceChildren(...refs);select.value=refs[0].value;
+      this._renderRecovery(true);
+      this._recoveryUrl=url;url=null;
+      status.textContent='';this.q('recovery-preview').hidden=false;
+    }catch(err){
+      if(this._nativeDiagRun===run){this._recovery=null;status.textContent=err?.message||'The recovery map image could not be displayed.';}
+    }finally{if(url)URL.revokeObjectURL(url);}
+  }
+  _renderRecovery(resetNative=false){
+    if(!this._recovery||!this._hass?.user?.is_admin)return;
+    const selected=this.q('recovery-reference').value;
+    const {references,size,native_intersections:native,unresolved_cells:unresolved}=this._recovery;
+    const ref=references[selected];if(ref?.state!=='ready')return;
+    const nativeSelect=this.q('recovery-native'), nativeLabel=this.q('recovery-native-label');
+    nativeSelect.hidden=nativeLabel.hidden=selected!=='published'||native.state!=='ready';
+    const px=record=>`${record.px2===0&&record.polygons.length?'<0.001':record.px2} px²`;
+    if(resetNative){
+      nativeSelect.replaceChildren(option('','None'),...(nativeSelect.hidden?[]:native.choices.map((part,i)=>
+        option(String(i),`Segment ${part.segment} × ${part.area_name} (${px(part)})`))));
+      nativeSelect.value='';
+    }
+    const choice=(!nativeSelect.hidden&&nativeSelect.value!=='')?native.choices[Number(nativeSelect.value)]:null;
+    this.q('recovery-native-detail').textContent=choice?`Purple: segment ${choice.segment} ∩ published ${choice.area_name} (${px(choice)}). This is an intersection, not verified native ownership.`:
+      selected==='published'&&native.state==='too_complex'?'Native overlap overlays exceed preview limits; see the segment table.':
+      nativeSelect.hidden?'':'Select a native overlap to see where a segment intersects a published Area.';
+    this.q('recovery-coverage').textContent=`Current floor: ${px(ref.gaps)} uncovered (yellow); ${px(ref.overlaps)} covered by multiple saved outlines (red). `+
+      `Saved outlines outside known floor: ${px(ref.outside)} (gray dashes). `+
+      (unresolved?`${unresolved} unclassified cell(s); coverage totals apply only to known traversable floor.`:
+        'Coverage counts outlines, not Area assignments or native segment ownership.');
+    const layers=this.q('recovery-layers'),areas=this.q('recovery-areas'),labels=[];
+    layers.replaceChildren();areas.replaceChildren();
+    for(const [i,room] of ref.rooms.entries()){
+      const color=COLORS[i%COLORS.length],item=document.createElement('li');
+      item.textContent={area:room.name,pending:`${room.name} (pending new Area)`,missing:`${room.name} (Area no longer found)`,unassigned:'Unassigned'}[room.assignment];
+      areas.append(item);
+      layers.append(this._path(room.polygons,color,'.18',false));
+      labels.push(this._mapLabel(room.label,String(i+1),Math.min(...size),.034));
+    }
+    for(const [part,color,opacity,dashed] of [[ref.outside,'#64748b','.20',true],[ref.gaps,'#ffdc3d','.73'],
+      [ref.overlaps,'#f53131','.76'],[choice,'#bd55f5','.79']]){
+      if(!part?.polygons.length)continue;
+      const path=this._path(part.polygons,color,opacity,false);
+      if(dashed)path.setAttribute('stroke-dasharray','7 4');
+      layers.append(path);
+    }
+    layers.append(...labels);
   }
   _canCheckNative(){
     return this._robotReady()&&this._data?.published_revision>0&&!this.mode&&!this.pending&&!this.review;
