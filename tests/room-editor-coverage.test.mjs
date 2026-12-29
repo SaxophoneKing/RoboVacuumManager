@@ -282,3 +282,25 @@ test('detached-floor preview distinguishes projected ownership from unresolved f
   assert.match(text(),/no exact whole-Space match is claimed/);
   assert.doesNotMatch(text(),/Projected exact Spaces|Would complete/);
 });
+
+test('rejected finite stroke can be inspected without writes or a valid candidate',()=>{
+  const {e,calls}=draftEditor();
+  e._data.published=true;e._data.published_revision=7;
+  const trial={endpoints:[{x:1,y:2},{x:4,y:2}],crossings:[[{x:2,y:2},{x:3,y:2}]],
+    span_count:1,piece_count:1,stage:'published',reason:'finite_piece_count'};
+  e._nativeReport={status:'blocked',first_edit:{candidate:null,segments:[{
+    segment:3,components:9,protected:false,overlaps:[],checks:[],attempts:[trial],
+  }]}};
+  e._renderFirstEdit(e._nativeReport);
+  const button=e.q('native-segments').children[0].children[0].children[1].children[0].children[1];
+  assert.equal(button.disabled,false);
+  button.onclick();
+  const drawn=e.q('sketch').children;
+  assert.equal(drawn.filter(el=>el.tag==='circle').length,2);
+  assert.ok(drawn.some(el=>el.attributes.stroke==='#ffcc40'));
+  assert.match(e.q('native-overlay-notice').textContent,/1 piece\(s\) from the checked component/);
+  assert.match(e.q('native-overlay-notice').textContent,/did not produce exactly two/);
+  assert.equal(calls.length,0);
+  e.dirty=true;e._drawRobot();
+  assert.equal(e.q('native-overlay-notice').hidden,true);
+});
