@@ -14,6 +14,7 @@ from shapely.ops import split
 
 from .native_boundary_plan import plan_boundaries
 from .native_first_edit import first_edit_review
+from .native_split_dry_run import split_dry_run
 from .space_plan import GRID, already_synced, effective_spaces, matching_segments, native_shapes, to_robot
 from .room_coverage import analyze, require_complete
 
@@ -87,7 +88,8 @@ def published_preflight(snap, layout, areas, floors, observed_names):
             'blockers': [{key: value for key, value in block.items() if key != 'polygons'} for block in plan['blockers']],
             'unsegmented': plan['unsegmented'], 'limited': plan['limited'],
             'area_matches': rows, 'one_edit_candidate': bool(candidate), 'revision': layout['revision'],
-            'prior_write_unconfirmed': layout.get('native_sync') == 'unconfirmed', 'first_edit': diagnostic}
+            'prior_write_unconfirmed': layout.get('native_sync') == 'unconfirmed', 'first_edit': diagnostic,
+            'split_dry_run': split_dry_run(snap, layout, diagnostic, native)}
 
 
 def _review(snap, layout, areas, floors, plan_operation):

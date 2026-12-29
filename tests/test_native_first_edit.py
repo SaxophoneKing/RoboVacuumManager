@@ -492,3 +492,39 @@ class FirstEditTests(unittest.TestCase):
         self.assertTrue(trace['grid_preview_verified'])
         self.assertGreater(trace['published_grid_comparison']['compared'], 0)
         self.assertEqual(trace['grid_comparison']['changed'],0)
+
+    def test_grid_verified_payload_uses_vm_transform_and_rejects_non_verified_endpoints(self):
+        from copy import deepcopy
+        encoder = import_module('vm_adapter_test.native_split_dry_run')
+        floor = box(0,0,24,24)
+        x = 8.016
+        args = fixture({'a':box(0,0,x,24), 'b':box(x,0,24,24)}, {3:floor})
+        owners, native, fp, _ = args
+        fp.size = (160,160)
+        report = review.first_edit_review(*args)
+        self.assertEqual(report['candidate']['verification'],'grid')
+        snap = {'flag':0,'footprint':fp,'content':S(map_data=S(additional_parameters={}))}
+        rev = {'revision':9}
+        dry_run = encoder.split_dry_run(snap,rev,report,native)
+        self.assertEqual(dry_run['status'],'ready')
+        self.assertIsNone(dry_run['map_index'])
+        self.assertEqual(dry_run['map_flag'],0)
+        # Fixture V1 map left=30, top=40, height=40, 4px per 50mm.
+        self.assertEqual(dry_run['payload']['params']['data'],[3,1600,3950,1600,3650])
+
+        invalid = deepcopy(report)
+        invalid['candidate']['trace']['endpoints'][0]['x'] += .016  # not the verified rounded stroke
+        no_payload = encoder.split_dry_run(snap,rev,invalid,native)
+        self.assertEqual(no_payload['status'],'unavailable')
+        self.assertNotIn('payload',no_payload)
+        invalid = deepcopy(report)
+        invalid['candidate']['trace']['grid_preview_verified'] = False
+        self.assertEqual(encoder.split_dry_run(snap,rev,invalid,native)['status'],'unavailable')
+        invalid = deepcopy(report)
+        invalid['candidate']['detached_unresolved'] = 1
+        self.assertEqual(encoder.split_dry_run(snap,rev,invalid,native)['status'],'unavailable')
+        invalid = deepcopy(report)
+        invalid['segments'][0]['protected'] = True
+        self.assertEqual(encoder.split_dry_run(snap,rev,invalid,native)['status'],'unavailable')
+        self.assertEqual(encoder.split_dry_run(snap,{**rev,'native_sync':'unconfirmed'},report,native)['status'],
+                         'unavailable')

@@ -396,3 +396,32 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
     def test_preflight_drops_duplicate_and_unreported_room_names(self):
         self.assertEqual(api._reported_room_names([S(segment_id=1, raw_name='A'), S(segment_id=1, raw_name='A'),
                                                    S(segment_id=2, raw_name=None), S(segment_id=3, raw_name='B')]), {3:'B'})
+
+    async def test_native_divide_dry_run_uses_fresh_map_and_does_not_contact_writer(self):
+        await self._publish_for_preflight()
+        combined = content(4, 2, bytes([31]*8))
+        combined.map_data.rooms = {3: S(name='Combined fixture segment')}
+        live = adapter.read_footprint(combined)
+        self.assertEqual(live.identity, self.fp.identity)
+        self.snap.update(content=combined, footprint=live)
+        await self.command('native_preflight', revision=1, published_revision=7)
+        self.assertFalse(self.errors)
+        self.refresh.assert_awaited_once()
+        self.writer.assert_not_awaited()
+        self.assertFalse(self.published.writes or self.private.writes)
+        dry = self.results[-1]['split_dry_run']
+        self.assertEqual((dry['status'], dry['sent']), ('ready', False))
+        self.assertEqual((dry['map_flag'], dry['map_index'], dry['published_revision'], dry['segment']), (1,111,7,3))
+        # Fixture V1 map left=30, top=100, height=2, 4px per 50mm.
+        self.assertEqual(dry['endpoints_mm'], [[1600,5050],[1600,4950]])
+        self.assertEqual(dry['payload'], {'method':'split_segment',
+                                          'params':{'data':[3,1600,5050,1600,4950], 'need_retry':1}})
+
+    async def test_native_dry_run_is_unavailable_for_a_merge_preview(self):
+        await self._publish_for_preflight(merge=True)
+        await self.command('native_preflight', revision=1, published_revision=7)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.results[-1]['first_edit']['candidate']['kind'], 'merge')
+        dry = self.results[-1]['split_dry_run']
+        self.assertEqual((dry['status'],dry['sent']), ('unavailable',False))
+        self.assertNotIn('payload',dry)

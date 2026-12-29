@@ -150,6 +150,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <h3>First boundary edit (read-only)</h3>
             <p id="native-first"></p>
             <button type="button" id="native-show-line" hidden aria-pressed="false">Show candidate edge on map</button>
+            <section id="native-split-dry-run" aria-labelledby="native-split-heading" hidden>
+              <h3 id="native-split-heading">Native divide dry run (not sent)</h3>
+              <p id="native-split-context"></p>
+              <pre id="native-split-payload" style="white-space:pre-wrap;overflow-wrap:anywhere" hidden></pre>
+              <p id="native-split-note" class="muted" hidden></p>
+            </section>
             <h3>Current segment diagnostics</h3><ul id="native-segments"></ul>
             <h3>Full layout simulation</h3><ol id="native-steps"></ol>
             <p id="native-blockers"></p>
@@ -780,6 +786,26 @@ class VacuumManagerRoomEditor extends HTMLElement {
       report.status==='matches'?'No boundary edit needed.':
       `No exact or grid-verified first preview found${diagnostic?.limited?' within the search limit':''}. Expand a segment to see its overlaps and rejected checks.`;
   }
+  _renderSplitDryRun(report){
+    const preview=report.split_dry_run;
+    const section=this.q('native-split-dry-run'), payload=this.q('native-split-payload'), note=this.q('native-split-note');
+    section.hidden=!preview;
+    const ready=preview?.status==='ready'&&preview.sent===false&&preview.published_revision===report.revision;
+    payload.hidden=note.hidden=!ready;
+    payload.textContent='';note.textContent='';
+    if(!ready){
+      this.q('native-split-context').textContent=preview?.reason||'No divide payload was prepared for this report.';
+      return;
+    }
+    const [a,b]=preview.endpoints_mm;
+    const index=preview.map_index==null?'':` · V1 map index ${preview.map_index}`;
+    this.q('native-split-context').textContent=`Active map flag ${preview.map_flag}${index} · published layout ${preview.published_revision} · `+
+      `native segment ${preview.segment} (${preview.verification==='grid'?'grid-verified':'exact geometry'}). `+
+      `A = (${a.join(', ')}) mm; B = (${b.join(', ')}) mm.`;
+    payload.textContent=JSON.stringify(preview.payload,null,2);
+    note.textContent='Display only. The wrapped payload was not sent. The active map flag and layout revision are context, not split parameters. '+
+      'Firmware acceptance and the Home Assistant final-reply path are unverified. ["retry"] is an acknowledgement, not a final result.';
+  }
   _renderNative(){
     this.q('native-sync').hidden=!this._data?.published_revision;
     this.q('native-check').disabled=!this._canCheckNative();
@@ -787,6 +813,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-report').hidden=!report;
     if(!report)return;
     this._renderFirstEdit(report);
+    this._renderSplitDryRun(report);
     const descriptions={matches:'Boundaries already match.',planned:'A complete boundary change was simulated.',
       partial:'Only part of the boundary change could be simulated.',blocked:'No complete boundary change was verified.'};
     const candidate=report.first_edit?.candidate?' A first edit was found independently of the full simulation.':'';
