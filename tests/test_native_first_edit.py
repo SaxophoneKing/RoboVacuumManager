@@ -118,3 +118,46 @@ class FirstEditTests(unittest.TestCase):
         self.assertEqual(report['candidate']['segments'], [3, 4])
         self.assertTrue(report['candidate']['needs_followup_split'])
         self.assertEqual(report['candidate']['completed'], [])
+
+    def test_finite_divide_leaves_other_arm_and_detached_patches_whole(self):
+        left, right = box(0, 0, 8, 28), box(16, 0, 24, 28)
+        core = unary_union([left, right, box(8, 0, 16, 8)])
+        # The intended segment cuts off only the bottom of the left arm.
+        # An infinite horizontal line would also cut the right arm.
+        patches = [box(12, 20, 15, 24), box(26, 8, 30, 12)]
+        isolated = box(0, 16, 8, 28)
+        areas = {'kitchen': unary_union([isolated, *patches]), 'dining': core.difference(isolated)}
+        report = review.first_edit_review(*fixture(areas, {3: unary_union([core, *patches])}))
+        c = report['candidate']
+        self.assertEqual(c['segments'], [3])
+        self.assertCountEqual(c['completed'], ['Kitchen', 'Dining'])
+        self.assertEqual(c['detached_kept'], 2)
+        self.assertEqual(c['trace']['endpoints'], [{'x':0, 'y':16}, {'x':8, 'y':16}])
+        self.assertEqual((c['trace']['span_count'], c['trace']['piece_count']), (1, 2))
+
+    def test_floor_hole_reports_rejected_short_strokes_before_valid_bridge(self):
+        core = box(0, 0, 24, 24).difference(box(8, 8, 16, 16))
+        areas = {'dining': core.intersection(box(0, 0, 12, 24)), 'kitchen': core.intersection(box(12, 0, 24, 24))}
+        report = review.first_edit_review(*fixture(areas, {3: core}))
+        short_a, short_b, bridge = report['segments'][0]['attempts']
+        for short in (short_a, short_b):
+            self.assertEqual(short['reason'], 'finite_piece_count')
+            self.assertEqual((short['span_count'], short['piece_count']), (1, 1))
+        self.assertIsNone(bridge['reason'])
+        self.assertEqual((bridge['span_count'], bridge['piece_count']), (2, 2))
+        self.assertEqual(report['candidate']['trace'], bridge)
+        self.assertCountEqual(report['candidate']['completed'], ['Kitchen', 'Dining'])
+
+    def test_rounding_failure_reports_the_rounded_finite_stroke(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = box(0, 0, 24, 24)
+        # Map pixels round to robot millimeters independently at each endpoint.
+        x = 8.016
+        areas, _, fp, _ = fixture({'a':box(0, 0, x, 24), 'b':box(x, 0, 24, 24)}, {})
+        result, trace = finite.assess_stroke(core, areas, LineString([(x, 0),(x, 24)]), fp.frame, {'grid':1000})
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'], 'rounding_moves_boundary')
+        self.assertEqual(trace['stage'], 'rounded')
+        self.assertAlmostEqual(trace['endpoints'][0]['x'], 8.0)
+        self.assertEqual(trace['piece_count'], 2)

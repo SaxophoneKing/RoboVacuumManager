@@ -6,17 +6,18 @@ from itertools import combinations
 from shapely import difference, intersection, union_all
 from shapely.errors import GEOSException
 from shapely.geometry import LineString
-from shapely.ops import split
 from shapely.strtree import STRtree
 
 from .native_boundary_plan import (
     MAX_GRID_CHECKS, MAX_MERGE_TRIALS, MAX_TRIALS,
-    _preview_lines, _same, _split_on_transition, _transition_axes,
+    _preview_lines, _same,
 )
+from .native_finite_cut import finite_strokes, assess_stroke
 from .room_coverage import _join, _polygons
-from .space_plan import GRID, to_robot
+from .space_plan import GRID
 
 _MAX_SPLIT_COMPONENTS = 512
+_MAX_PREVIEWS_PER_SEGMENT = 6
 
 
 @dataclass
@@ -27,26 +28,11 @@ class _Divide:
     checked_area: float
     detached_kept: int = 0
     detached_unresolved: int = 0
+    trace: dict | None = None
 
     @property
     def rank(self):
         return not self.detached_unresolved, len(self.completed), self.checked_area
-
-
-def _finite_line(seam, frame):
-    """The rounded finite stroke, with numerical tolerance only at its ends."""
-    left, top, _, height, pitch = frame
-    ends = [tuple(round(v) for v in p) for p in to_robot(LineString([seam.coords[0], seam.coords[-1]]), frame).coords]
-    (x, y), (a, b) = [((u / 50 - left) * pitch, (height - 1 + top - v / 50) * pitch) for u, v in ends]
-    dx, dy = a - x, b - y
-    # Extend only by a numerical tolerance, so a rounded endpoint on an edge can node it.
-    eps = GRID * 2 / max(abs(dx), abs(dy), GRID)
-    return LineString([(x - dx * eps, y - dy * eps), (a + dx * eps, b + dy * eps)])
-
-
-def _finite_exact(source, desired, line):
-    pieces = list(split(source, line).geoms)
-    return len(pieces) == 2 and any(_same(pieces[i], desired[0]) and _same(pieces[1 - i], desired[1]) for i in range(2))
 
 
 def first_edit_review(target, native, fp, names):
@@ -64,6 +50,7 @@ def first_edit_review(target, native, fp, names):
     native = {seg: shape for seg, shape in sorted(native.items()) if shape.area}
     checks = {seg: Counter() for seg in native}
     cells = {seg: {} for seg in native}
+    attempts = {seg: [] for seg in native}
     candidates = []
 
     def overlaps(shape):
@@ -105,7 +92,7 @@ def first_edit_review(target, native, fp, names):
                      for core, carry in zip(connected_sides, kept, strict=True)]
         return projected, sum(map(len, kept)), reasons
 
-    def find_split(shape, parts, rejected):
+    def find_split(shape, parts, rejected, traced=lambda _: None):
         if len(parts) < 2:
             rejected('no_boundary_inside')
             return None
@@ -120,15 +107,15 @@ def first_edit_review(target, native, fp, names):
             if len(core_parts) < 2:
                 continue
             transitions = True
-            axes = _transition_axes(core_parts)
-            if not axes:
+            strokes = list(finite_strokes(core_parts))
+            if not strokes:
                 rejected('no_straight_transition')
                 continue
             # Only the finite, actual crossing of this component defines the
             # cut. Never slice detached floor by extending the line past it.
             detached = [(piece, parts) for j, (piece, parts) in enumerate(
                 zip(components, pieces_by_owner, strict=True)) if i != j]
-            for axis in axes:
+            for stroke in strokes:
                 if not budget['cuts']:
                     budget['limited'] = True
                     rejected('search_limit')
@@ -136,18 +123,12 @@ def first_edit_review(target, native, fp, names):
                     break
                 budget['cuts'] -= 1
                 try:
-                    result, reason, cell = _split_on_transition(core, core_parts, axis, fp.frame, budget)
+                    result, trace = assess_stroke(core, core_parts, stroke, fp.frame, budget)
+                    traced(trace)
                     if result is None:
-                        rejected(reason, cell)
+                        rejected(trace['reason'], trace['cell'])
                         continue
-                    pieces, groups, seam, rounded, _ = result
-                    if rounded:
-                        rejected('rounding_moves_boundary')
-                        continue
-                    stroke = _finite_line(seam, fp.frame)
-                    if not _finite_exact(core, pieces, stroke):
-                        rejected('finite_line_does_not_split')
-                        continue
+                    pieces, groups, stroke = result
                     projected, kept, reasons = account_for_detached(stroke, groups, pieces, detached)
                     unresolved = sum(reasons.values())
                     if not unresolved and not _same(shape, union_all(projected, grid_size=GRID)):
@@ -160,7 +141,7 @@ def first_edit_review(target, native, fp, names):
                 # claimed complete while any detached ownership is unresolved.
                 completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
                                                    if len(side) == 1 and _same(piece, target[side[0]])]
-                current = _Divide(seam, groups, completed, core.area, kept, unresolved)
+                current = _Divide(stroke, groups, completed, core.area, kept, unresolved, trace)
                 if best is None or current.rank > best[0].rank:
                     best = current, reasons
                 if len(completed) == 2:
@@ -180,15 +161,20 @@ def first_edit_review(target, native, fp, names):
     owners = {seg: overlaps(shape) for seg, shape in native.items()}
     protected = {seg for seg, parts in owners.items()
                  if len(parts) == 1 and _same(native[seg], target[next(iter(parts))])}
+    def retain_trace(seg, trace):
+        if len(attempts[seg]) < _MAX_PREVIEWS_PER_SEGMENT:
+            attempts[seg].append(trace)
+
     for seg, shape in native.items():
         if seg not in protected:
-            found = find_split(shape, owners[seg], lambda reason, cell=None: record(seg, reason, cell))
+            found = find_split(shape, owners[seg], lambda reason, cell=None: record(seg, reason, cell),
+                               lambda trace: retain_trace(seg, trace))
             if found:
                 candidates.append((not found.detached_unresolved, len(found.completed), 1, found.checked_area,
                     {'kind': 'split', 'segments': [seg], 'groups': [[names[k] for k in side] for side in found.groups],
                      'completed': [names[k] for k in found.completed], 'lines': _preview_lines(found.seam),
                      'detached_kept': found.detached_kept, 'detached_unresolved': found.detached_unresolved,
-                     'checked_percent': round(100 * found.checked_area / shape.area, 1)}))
+                     'checked_percent': round(100 * found.checked_area / shape.area, 1), 'trace': found.trace}))
 
     # Remove only an obsolete shared edge. A mixed merge is only useful if the
     # union exposes at least one exact published divider for a later split.
@@ -236,7 +222,7 @@ def first_edit_review(target, native, fp, names):
                 'overlaps': [{'name': names[k], 'segment_percent': round(100 * parts[k].area / shape.area, 2),
                               'space_percent': round(100 * parts[k].area / target[k].area, 2)}
                              for k in sorted(parts, key=lambda k: (-parts[k].area, names[k].casefold(), k))],
-                'checks': reasons}
+                'checks': reasons, 'attempts': attempts.get(seg, [])}
 
     rows = [row(seg, shape, owners[seg]) for seg, shape in native.items()]
     unlabeled = _join(list(_polygons(difference(fp.shape, union_all(list(native.values()), grid_size=GRID), grid_size=GRID))))

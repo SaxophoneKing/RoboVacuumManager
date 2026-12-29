@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.9 / build 0712a87f88758459b8bb
+// Vacuum Manager Room Editor 0.3.10 / build 25251c2e1b9a09a427f3
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '0712a87f88758459b8bb';
+const ROOM_BUILD = '25251c2e1b9a09a427f3';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -138,6 +138,7 @@ const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
+  finite_piece_count:'The finite stroke did not produce exactly two floor pieces',
   detached_floor:'This merge would involve disconnected floor pieces and was not modeled',
   detached_owner_unresolved:'A detached piece could not be assigned to one output from published ownership alone',
   stroke_touches_detached:'The finite stroke also touches detached floor; that piece is not verified',
@@ -214,6 +215,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <svg id="map" aria-label="Map showing the verified footprint, draft rooms, and boundary previews" viewBox="0 0 1 1">
           <image preserveAspectRatio="none"/><g id="footprint" pointer-events="none"/><g id="regions"/><g id="sketch" pointer-events="none"/>
         </svg>
+        <p id="native-overlay-notice" class="muted" hidden></p>
         <div id="robot-bottom">
           <section id="robot-review" aria-labelledby="robot-review-title" hidden>
             <h2 id="robot-review-title"></h2><p id="robot-review-detail"></p>
@@ -282,6 +284,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-check').onclick=()=>void this._checkNative();
     this.q('native-show-line').onclick=()=>{
       if(!this._canShowNativeLine())return;
+      this._nativeTrial=null;
       this._showNativeLine=!this._showNativeLine;this._render();
       if(this._showNativeLine)this.q('map').scrollIntoView?.({block:'nearest'});
     };
@@ -519,12 +522,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _drawRobot(){
     const floor=this.q('footprint'), rooms=this.q('regions'), sketch=this.q('sketch');
     for(const layer of [floor,rooms,sketch])layer.replaceChildren();
+    this.q('native-overlay-notice').hidden=true;
     if(!this._size||!this._source)return;
     const rim=this._path(this._source.outline,'#42bdab',0,false);
     if(this._source.unresolved||this._needsRefresh)rim.setAttribute('stroke','#e69f00');
     rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
     const pending=this.pending, choice=pending?.choices[pending.choice];
-    if(this._showNativeLine&&this._canShowNativeLine())for(const line of this._nativeReport.first_edit.candidate.lines){
+    const selectedNative=this._showNativeLine&&this._canShowNativeLine();
+    const trial=this._canInspectNativeGeometry()&&(this._nativeTrial||
+      (selectedNative&&this._nativeReport.first_edit.candidate.trace));
+    if(trial)this._drawNativeTrial(trial,sketch);
+    else if(selectedNative)for(const line of this._nativeReport.first_edit.candidate.lines){
       sketch.append(this._surfaceLine(line,'#202020',6,false),this._surfaceLine(line,'#ffcc40',3,true));
     }
     for(const [i,r] of this.regions.entries()){
@@ -708,7 +716,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   async _checkNative(){
     if(!this._canCheckNative())return;
-    this._nativeReport=null;this._showNativeLine=false;
+    this._nativeReport=null;this._showNativeLine=false;this._nativeTrial=null;
     this._setStatus('Reading the active Roborock map and room names. No changes will be sent.');
     await this._perform(async()=>{
       const report=await this._robotRequest('native_preflight',{published_revision:this._data.published_revision});
@@ -718,9 +726,47 @@ class VacuumManagerRoomEditor extends HTMLElement {
       };
     });
   }
+  _canInspectNativeGeometry(){
+    return Boolean(this._nativeReport&&this._data?.published&&!this.dirty&&this._canCheckNative());
+  }
   _canShowNativeLine(){
-    return Boolean(this._nativeReport?.first_edit?.candidate?.lines?.length&&this._data?.published&&
-      !this.dirty&&this._canCheckNative());
+    return this._canInspectNativeGeometry()&&Boolean(this._nativeReport.first_edit?.candidate?.lines?.length);
+  }
+  _trialSummary(trial){
+    const pos=({x,y})=>`(${Number(x.toFixed(2))}, ${Number(y.toFixed(2))})`;
+    const [a,b]=trial.endpoints;
+    return `${trial.stage==='rounded'?'Rounded':'Published'} stroke: A ${pos(a)} → B ${pos(b)} (map pixels). `+
+      `${trial.span_count} interior floor span(s), ${trial.piece_count} piece(s) from the checked component. `+
+      (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
+      (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'');
+  }
+  _drawNativeTrial(trial,sketch){
+    sketch.append(this._surfaceLine(trial.endpoints,'#202020',6,false),this._surfaceLine(trial.endpoints,'#fff',3,true));
+    for(const span of trial.crossings)sketch.append(this._surfaceLine(span,'#ffcc40',4,false));
+    const radius=Math.min(...this._size)*.012;
+    for(const [i,p] of trial.endpoints.entries()){
+      const dot=svg('circle');dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);dot.setAttribute('r',radius);
+      dot.setAttribute('fill','#53e6ff');dot.setAttribute('stroke','#173741');
+      const text=svg('text');text.setAttribute('x',p.x+radius);text.setAttribute('y',p.y-radius);
+      text.setAttribute('fill','#173741');text.setAttribute('stroke','#fff');text.setAttribute('paint-order','stroke');
+      text.setAttribute('font-size',radius*2);text.textContent=i?'B':'A';sketch.append(dot,text);
+    }
+    const notice=this.q('native-overlay-notice');notice.hidden=false;
+    notice.textContent=`${this._trialSummary(trial)} Gold marks the crossed floor${trial.span_count>trial.crossings.length?
+      ` (showing ${trial.crossings.length} of ${trial.span_count} spans)`:''}. Read-only preview.`;
+  }
+  _showNativeAttempt(attempt,button){
+    if(!this._canInspectNativeGeometry())return;
+    const selected=this._nativeTrial!==attempt;
+    this._nativeTrial=selected?attempt:null;this._showNativeLine=false;
+    this.q('native-show-line').setAttribute('aria-pressed','false');
+    this.q('native-show-line').textContent='Show candidate edge on map';
+    for(const other of this.q('native-segments').querySelectorAll?.('[data-stroke]')||[]){
+      other.setAttribute('aria-pressed','false');other.textContent='Show stroke on map';
+    }
+    button.setAttribute('aria-pressed',String(selected));button.textContent=selected?'Hide stroke on map':'Show stroke on map';
+    this._drawRobot();
+    if(selected)this.q('map').scrollIntoView?.({block:'nearest'});
   }
   _renderFirstEdit(report){
     const diagnostic=report.first_edit, candidate=diagnostic?.candidate;
@@ -728,7 +774,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     show.setAttribute('aria-pressed',String(!show.hidden&&Boolean(this._showNativeLine)));
     show.textContent=this._showNativeLine?'Hide candidate edge':'Show candidate edge on map';
     const segments=this.q('native-segments');segments.replaceChildren();
-    for(const {segment,protected:keep,components,overlaps,checks} of diagnostic?.segments||[]){
+    for(const {segment,protected:keep,components,overlaps,checks,attempts=[]} of diagnostic?.segments||[]){
       const row=document.createElement('li'), details=document.createElement('details'), summary=document.createElement('summary');
       const label=segment==null?'Unsegmented floor':`Segment ${segment}`;
       summary.textContent=`${label}${keep?' — protected exact match':''} · ${components} floor piece(s)`+
@@ -745,6 +791,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
         item.textContent=(FIRST_EDIT_CHECKS[reason]||reason)+
           (cell?` (example: grid row ${cell.row}, column ${cell.column})`:'')+(count>1?` — ${count} occurrences`:'');
         entries.append(item);
+      }
+      for(const [i,attempt] of attempts.entries()){
+        const item=document.createElement('li');item.append(`Stroke ${i+1}: ${this._trialSummary(attempt)} `);
+        const button=document.createElement('button');button.type='button';button.dataset.stroke='';
+        button.disabled=!this._canInspectNativeGeometry();
+        button.setAttribute('aria-pressed',String(attempt===this._nativeTrial&&!button.disabled));
+        button.textContent=attempt===this._nativeTrial&&!button.disabled?'Hide stroke on map':'Show stroke on map';
+        button.onclick=()=>this._showNativeAttempt(attempt,button);item.append(button);entries.append(item);
       }
       details.append(entries);row.append(details);segments.append(row);
     }
