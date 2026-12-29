@@ -15,6 +15,14 @@ const SYNC_MESSAGES = {
   map_changed:'The active map changed. No robot map write was sent.', readback_unavailable:'Robot map read-back was unavailable.',
   unconfirmed:'Robot map edit is unconfirmed. Refresh, review, and publish again to recheck before starting a Space job.',
 };
+const NATIVE_LINK_STATUS = {
+  not_published:'No layout is published; robot segments can be inspected only.',
+  map_changed:'Saved layout and current map do not match. No Area links were assumed and no layout was changed.',
+  unconfirmed:'A native map write is unconfirmed. Review the saved layout before using Space Clean.',
+  calibration_changed:'Review the saved layout and its calibration before using Space Clean.',
+  invalid_layout:'The published layout has incomplete coverage or missing Areas.',
+  current:'Comparing the published layout with the current cached robot map. Live cleaning rechecks the map.',
+};
 const SURFACE_COLOR = '#52e4ff';
 const ISSUE_COLORS = {overlap:'#e4425f',void:'#f19d19'};
 const draftRegions = regions => regions.map(r=>r.intent?{id:r.id,area_id:r.area_id,polygons:r.intent}:r);
@@ -86,6 +94,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <div class="inspector" id="inspector" hidden></div>
         <h2>Area assignments</h2>
         <div id="list"></div>
+        <details id="native-links">
+          <summary>Robot rooms &amp; Assist</summary>
+          <p>Compare the current robot rooms with the published Home Assistant Areas. This check never commands the robot.</p>
+          <button id="check-native" type="button">Check robot-room links</button>
+          <p id="native-summary" role="status"></p><ul id="native-results" hidden></ul>
+          <label id="native-pick-label" hidden>Preview robot segment on map <select id="native-pick"></select></label>
+          <button id="native-adopt" type="button" hidden>Use outline for selected room</button>
+        </details>
         <div id="review" hidden></div><label id="native-label" hidden><input id="sync-native" type="checkbox"> Try verified native room sync on publish</label><button type="button" id="native-preview" hidden>Preview robot sync</button>
         <footer><button id="preview" class="primary">Review layout</button><button id="save" class="primary" hidden>Publish layout</button></footer>
         <dialog id="newroom" aria-labelledby="roomtitle">
@@ -150,6 +166,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('preview').onclick=()=>{if(this._publishable()){this.q('sync-native').checked=false;this.review=true;this._render();}};
     this.q('save').onclick=()=>void this._save();
     this.q('native-preview').onclick=()=>void this._previewNative();
+    this.q('check-native').onclick=()=>void this._inspectNative();
+    this.q('native-pick').onchange=()=>this._render();
+    this.q('native-links').ontoggle=()=>this._render();
+    this.q('native-adopt').onclick=()=>void this._adoptNative();
   }
   async _load(keepDraft=false){
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);return;}
@@ -158,7 +178,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       selected:this.selected,replace:this.replaceLayout};
     const observed=this._mapState();
     this._seenMap=observed;
-    this.surfaceHints=[];this._loading=true;this._setStatus('Loading the configured robot map…');this._render();
+    this.surfaceHints=[];this._native=null;this._loading=true;this._setStatus('Loading the configured robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -462,8 +482,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     return this._hass.callWS({type:`vacuum_manager/room_layout/${command}`,signature:this._data.signature,
       footprint:this._source.identity,revision:this._data.layout?.revision||0,regions:draftRegions(regions),new_rooms,replace_layout:this.replaceLayout,...extra});
   }
-  async _perform(task){
-    if(!this._editable())return;
+  async _perform(task,readOnly=false){
+    if(!this._editable()&&!(readOnly&&this._source&&!this._busy&&!this._loading&&!this._needsRefresh))return;
     const gen=this._generation;this._busy=true;this._render();
     try{const commit=await task();if(gen===this._generation)commit();}
     catch(err){if(gen===this._generation)this._setStatus(err.message||'The room edit could not be verified.',true);}
@@ -484,10 +504,62 @@ class VacuumManagerRoomEditor extends HTMLElement {
         this._setStatus(traced&&!traced.area_id?'Assign this room in Selected on map to include all traversable patches inside its outline at once.':
           winner?(winner.area_id?`Overlap assigned to ${this._roomName(winner)} in the draft.`:
             'Overlap cleared. Assign a Home Assistant Area to the selected room before publishing.'):
+          args.action==='native_adopt'?'Native outline applied to the draft. The Area assignment was kept. Review coverage or use Undo edit.':
           args.action==='surface_apply'?'Surface alignment applied to the draft. Use Undo edit to revert it or Review layout to publish.':
           'Draft updated. No Home Assistant Areas or robot settings were changed.');
       };
     });
+  }
+  async _inspectNative(){
+    this._native=null;
+    await this._perform(async()=>{
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/native_links'});
+      return ()=>{this._native=result;this._setStatus('Checked the cached robot map. Nothing was written.');};
+    },true);
+  }
+  _nativeOutline(){
+    const data=this._native;
+    if(!data||!this.q('native-links').open||this._needsRefresh||data.footprint!==this._source?.identity||
+      data.signature!==this._data?.signature||data.revision!==(this._data?.layout?.revision||0))return null;
+    const id=this.q('native-pick').value;
+    return data.segments.find(row=>String(row.id)===id&&row.polygons.length)||null;
+  }
+  async _adoptNative(){
+    const room=this._chosen(),outline=this._nativeOutline();
+    if(!room||!outline||!this._editable()||this.replaceLayout||this.mode||this.review||this.pending)return;
+    if(!window.confirm(`Use native segment ${outline.id} as the outline for ${this._roomName(room)}? The draft keeps its Area assignment. Nothing is written to the robot.`))return;
+    await this._update(this.regions,this.newRooms,{action:'native_adopt',first:room.id,
+      native_segment:outline.id,native_outline_key:outline.outline_key},room.id);
+  }
+  _renderNative(editBlocked,chosen){
+    this.q('check-native').disabled=!this._source||this._loading||this._busy||this._needsRefresh;
+    const out=this.q('native-results'),pick=this.q('native-pick'),data=this._native;
+    if(out._rendered!==data){
+      out._rendered=data;out.replaceChildren();pick.replaceChildren(option('','Choose a segment…'));
+      if(data){
+        for(const segment of data.segments){
+          const label=`Robot segment ${segment.id}`;
+          if(segment.polygons.length)pick.append(option(String(segment.id),label));
+        }
+        for(const link of data.links){
+          const row=document.createElement('li');
+          const route=link.segments.length?`native segment${link.segments.length===1?'':'s'} ${link.segments.join(', ')}`:
+            'no exact native match (try Preview plan for zones)';
+          row.textContent=`${link.name}: ${route}. ${link.phrases.length?`Assist: ${link.phrases.join(' / ')}`:'No unique Assist name or alias.'}`;
+          out.append(row);
+        }
+      }
+    }
+    const stale=data&&(this._needsRefresh||data.footprint!==this._source?.identity||data.signature!==this._data?.signature||
+      data.revision!==(this._data?.layout?.revision||0));
+    out.hidden=Boolean(stale)||!data?.links.length;
+    this.q('native-summary').textContent=!data?'':stale?'The map or saved revision changed. Refresh the editor and check again.':
+      `${data.segments.length} robot segment(s). ${NATIVE_LINK_STATUS[data.publication]||''} ${data.writer_available?'':'No native writer is installed.'}`;
+    this.q('native-pick-label').hidden=!data||stale||pick.options.length<=1;
+    pick.disabled=this._busy||this._loading||Boolean(this.mode||this.review||this.pending);
+    const adopt=this.q('native-adopt');
+    adopt.hidden=!this._nativeOutline()||this.stale||this.replaceLayout;
+    adopt.disabled=editBlocked||!chosen;
   }
   async _previewNative(){
     if(!this.review||!this._publishable())return;
@@ -506,7 +578,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     await this._perform(async()=>{
       const data=await this._call('save',this.regions,this.newRooms,{sync_native:this.q('sync-native').checked});
       return ()=>{
-        this._data={...this._data,...data};
+        this._data={...this._data,...data};this._native=null;
         const saved=new Map(data.layout.regions.map(r=>[r.id,r]));
         this.regions=this.regions.filter(r=>saved.has(r.id)).map(r=>({...r,area_id:saved.get(r.id).area_id}));this.newRooms=[];
         this.issues=[];this.canPublish=true;this.dirty=false;this.replaceLayout=false;this.undo=[];this._cancel();
@@ -573,6 +645,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
         surfaces.append(this._surfaceLine(points,'transparent',14,false,hint.target||hint.id),
           this._surfaceLine(points,pickedEdge?'#ff79da':SURFACE_COLOR,4,true));
       }
+    }
+    const native=!this.mode&&!this.review&&!this.pending&&this._nativeOutline();
+    if(native){
+      const preview=this._path(native.polygons,'#ff79da',.25,false);
+      preview.setAttribute('stroke-dasharray','6 4');sketch.append(preview);
     }
     if(this.points.length&&!parts&&!this.pending?.ready){
       const line=svg('polyline');line.setAttribute('points',this.points.map(tuple).join(' '));line.setAttribute('fill','none');
@@ -657,6 +734,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     review.hidden=!this.review;this.q('native-label').hidden=!this.review;this.q('sync-native').disabled=this._busy;
     this.q('native-preview').hidden=!this.review;this.q('native-preview').disabled=!this._publishable();
     review.textContent=`Review ${active.length} room(s). Publishing will create ${this.newRooms.length} new Home Assistant Area(s), if any. The layout is always saved in Home Assistant. Native sync can attempt one supported boundary edit.${this.replaceLayout?' This replaces the saved layout.':''}`;
+    this._renderNative(editBlocked,chosen);
     this._draw();
   }
 }

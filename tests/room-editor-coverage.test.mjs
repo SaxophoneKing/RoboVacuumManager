@@ -229,3 +229,31 @@ test('no-mask manual alignment collects endpoints and requests a preview before 
   assert.equal(calls[1].surface_shape,'straight');
   assert.equal(e.pending.ready,true);
 });
+
+test('native outline preview follows selection and refuses a stale frame or saved revision',()=>{
+  const e=editor(),pick={value:'7'},panel={open:true};
+  e.q=id=>({'native-links':panel,'native-pick':pick}[id]);
+  e._data={signature:'current',layout:{revision:4}};
+  const segment={id:7,polygons:outline,outline_key:'readback'};
+  e._native={signature:'current',footprint:'token',revision:4,segments:[segment]};
+  assert.equal(e._nativeOutline(),segment);
+  e._data.layout.revision++;
+  assert.equal(e._nativeOutline(),null);
+  e._data.layout.revision--;
+  e._source.identity='different';
+  assert.equal(e._nativeOutline(),null);
+  e._source.identity='token';
+  panel.open=false;
+  assert.equal(e._nativeOutline(),null);
+});
+
+test('robot link inventory can be inspected against a stale layout without publishing it',async()=>{
+  const e=editor(),sent=[];
+  e.stale=true;e._render=()=>{};e._setStatus=()=>{};
+  const data={publication:'map_changed',links:[],segments:[]};
+  e._hass={callWS:async msg=>{sent.push(msg.type);return data;}};
+  await e._inspectNative();
+  assert.deepEqual(sent,['vacuum_manager/room_layout/native_links']);
+  assert.equal(e._native,data);
+  assert.equal(e.stale,true);
+});
