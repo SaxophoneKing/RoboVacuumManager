@@ -54,13 +54,42 @@ class FirstEditTests(unittest.TestCase):
         self.assertIsNone(result['segments'][2]['segment'])
         self.assertEqual(result['segments'][2]['checks'][0]['reason'], 'unsegmented')
 
-    def test_detached_pieces_are_diagnostic_not_first_edit(self):
-        floor = box(0, 0, 16, 8).union(box(24, 0, 32, 8))
-        inputs = fixture({'hall': box(0, 0, 8, 8).union(box(24, 0, 32, 8)), 'bath': box(8, 0, 16, 8)}, {7: floor})
+    def test_detached_pieces_on_opposite_side_or_projected_line_do_not_block_divide(self):
+        main = box(0, 0, 16, 8)
+        # Two Hall pieces are outside the finite divider: one is on its opposite
+        # geometric side, the other straddles the infinite projection of it.
+        hall_fragments = box(24, 0, 32, 8).union(box(4, 12, 12, 16))
+        bath_fragment = box(0, 12, 2, 16)
+        bedroom = box(32, 12, 36, 16).union(box(36, 20, 40, 24))
+        areas = {'hall': box(0, 0, 8, 8).union(hall_fragments),
+                 'bath': box(8, 0, 16, 8).union(bath_fragment), 'bedroom': bedroom}
+        inputs = fixture(areas, {1: bedroom, 7: unary_union([main, hall_fragments, bath_fragment])})
         result = review.first_edit_review(*inputs)
+        candidate = result['candidate']
+        self.assertTrue(result['segments'][0]['protected'])
+        self.assertEqual(result['segments'][1]['components'], 4)
+        self.assertEqual(candidate['segments'], [7])
+        self.assertEqual((candidate['detached_kept'], candidate['detached_unresolved']), (3, 0))
+        self.assertCountEqual(candidate['completed'], ['Hall', 'Bath'])
+        self.assertEqual({(pt['x'], pt['y']) for pt in candidate['lines'][0]}, {(8, 0), (8, 8)})
+
+    def test_unresolved_detached_ownership_does_not_hide_valid_connected_boundary(self):
+        main = box(0, 0, 16, 8)
+        detached = box(0, 12, 12, 16)
+        areas = {'hall': box(0, 0, 8, 8).union(box(0, 12, 4, 16)),
+                 'bath': box(8, 0, 16, 8).union(box(4, 12, 12, 16))}
+        result = review.first_edit_review(*fixture(areas, {3: main.union(detached)}))
+        candidate = result['candidate']
+        self.assertEqual((candidate['detached_kept'], candidate['detached_unresolved']), (0, 1))
+        self.assertEqual(candidate['completed'], [])
+        self.assertEqual({(pt['x'], pt['y']) for pt in candidate['lines'][0]}, {(8, 0), (8, 8)})
+        self.assertIn('detached_owner_unresolved', {c['reason'] for c in result['segments'][0]['checks']})
+
+    def test_no_connected_divider_when_owners_are_in_fully_separate_pieces(self):
+        a, b = box(0, 0, 8, 8), box(20, 0, 28, 8)
+        result = review.first_edit_review(*fixture({'a': a, 'b': b}, {3: a.union(b)}))
         self.assertIsNone(result['candidate'])
-        self.assertEqual(result['segments'][0]['components'], 2)
-        self.assertEqual(result['segments'][0]['checks'][0]['reason'], 'detached_floor')
+        self.assertEqual(result['segments'][0]['checks'][0]['reason'], 'no_divider_within_component')
 
     def test_quantization_tie_retains_example_robot_cell(self):
         inputs = fixture({'hall': box(0, 0, 10, 8), 'bath': box(10, 0, 16, 8)}, {3: box(0, 0, 16, 8)})
