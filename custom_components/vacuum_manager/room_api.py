@@ -15,7 +15,8 @@ from homeassistant.helpers.storage import Store
 from ._release import BUILD_ID
 from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_UID
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
-from .native_area_links import adopt_outline, inspect_links
+from .native_area_links import _native, adopt_outline, inspect_links
+from .native_division_review import review_divisions
 from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .room_layout import shape_rings
@@ -287,6 +288,7 @@ _COMMON = {
     vol.Optional("surface_manual"): bool,
     vol.Optional("native_segment"): int,
     vol.Optional("native_outline_key"): str,
+    vol.Optional("division_choice"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -307,6 +309,11 @@ async def edit_room_layout(hass, connection, msg):
 
                 result = await hass.async_add_executor_job(review)
                 result['writer_available'] = callable(hass.data.get(WRITER_KEY))
+            elif msg['action'] in ('division_review', 'division_apply'):
+                def reconcile():
+                    return review_divisions(snapshot, msg, areas, floors, _native(snapshot), retain_empty)
+
+                result = await hass.async_add_executor_job(reconcile)
             elif msg['action'] == 'native_adopt':
                 result = await hass.async_add_executor_job(adopt_outline, snapshot, msg, areas, floors, retain_empty)
             else:

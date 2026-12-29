@@ -117,3 +117,66 @@ class NativeAreaLinksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.old, self.layout)
         self.store.old = {**self.layout, 'signature': 'from-another-frame'}
         self.assertIsNone((await self.inspect(plan=True))['boundary_plan'])
+
+    def shift_fixture(self):
+        # Native Kitchen is three cells wide, Dining is five. Draw the HA
+        # divider just far enough into Dining to change a cell centre.
+        c = content(8, 1, bytes([15, 15, 15, 23, 23, 23, 23, 23]))
+        c.map_data.rooms = {1: object(), 2: object()}
+        self.fp = adapter.read_footprint(c)
+        self.snap.update(content=c, footprint=self.fp)
+        self.layout.update(size=list(self.fp.size), footprint=self.fp.identity,
+                           regions=[trace('r1', 'k', 0, 14.5), trace('r2', 'd', 14.5, 32)])
+        self.store.old = deepcopy(self.layout)
+
+    async def division(self, action='division_review', **changes):
+        msg = {'id': 3, 'signature': 'same-map', 'footprint': self.fp.identity, 'revision': 4,
+               'action': action, 'regions': self.layout['regions'], 'new_rooms': [], **changes}
+        await api.edit_room_layout(self.hass, self.conn, msg)
+        self.assertFalse(self.store.writes)
+
+    async def test_division_choice_verifies_live_geometry_and_keeps_draft_and_storage_separate(self):
+        self.shift_fixture()
+        writer = AsyncMock(side_effect=AssertionError('must not call writer'))
+        self.hass.data[api.WRITER_KEY] = writer
+        await self.division()
+        review = self.results[-1]
+        self.assertEqual(len(review['suggestions']), 1)
+        choice = review['suggestions'][0]
+        self.assertEqual((choice['from_name'], choice['to_name']), ('Kitchen', 'Dining'))
+        self.assertEqual(self.store.old, self.layout)
+        await self.division('division_apply', division_choice=choice['id'])
+        self.assertFalse(self.errors)
+        draft = self.results[-1]
+        self.assertTrue(draft['can_publish'])
+        self.assertEqual(draft['issues'], [])
+        self.assertEqual([(r['id'], r['area_id']) for r in draft['regions']], [('r1', 'k'), ('r2', 'd')])
+        self.assertEqual(max(p['x'] for p in draft['regions'][0]['polygons'][0][0]), 12)
+        self.assertEqual(self.store.old, self.layout)
+        await self.division(regions=[{'id': r['id'], 'area_id': r['area_id'], 'polygons': r['intent']}
+                                    for r in draft['regions']])
+        self.assertEqual(self.results[-1]['boundary_plan']['status'], 'matches')
+        self.assertEqual(self.results[-1]['suggestions'], [])
+        writer.assert_not_awaited()
+
+    async def test_choice_is_rejected_after_footprint_revision_or_native_labels_change(self):
+        self.shift_fixture()
+        await self.division()
+        key = self.results[-1]['suggestions'][0]['id']
+        await self.division('division_apply', division_choice=key, footprint='outdated')
+        self.assertIn('footprint changed', self.errors[-1][-1])
+        await self.division('division_apply', division_choice=key, revision=3)
+        self.assertIn('newer layout', self.errors[-1][-1])
+        c = content(8, 1, bytes([15, 15, 15, 15, 23, 23, 23, 23]))
+        c.map_data.rooms = {1: object(), 2: object()}
+        new = adapter.read_footprint(c)
+        self.assertEqual(new.identity, self.fp.identity)
+        self.snap.update(content=c, footprint=new)
+        await self.division('division_apply', division_choice=key)
+        self.assertIn('no longer valid', self.errors[-1][-1])
+        self.assertEqual(len(self.results), 1)
+
+    async def test_incomplete_draft_cannot_be_compared(self):
+        await self.division(regions=[trace('r1', 'k', 0, 4)])
+        self.assertIn('coverage issues', self.errors[-1][-1])
+        self.assertEqual(self.results, [])

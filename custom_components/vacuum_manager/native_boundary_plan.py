@@ -9,6 +9,8 @@ from shapely.geometry import LineString
 from shapely.ops import linemerge, split
 from shapely.strtree import STRtree
 
+from .room_coverage import _join, _polygons
+from .room_layout import shape_rings
 from .space_plan import GRID, to_robot
 
 MAX_STEPS = 48
@@ -131,12 +133,37 @@ def _cut_line(axis, reach):
     return LineString([(x-reach*dx, y-reach*dy), (x+reach*dx, y+reach*dy)])
 
 
+def _cut_sides(shape, axis, reach):
+    """Split exactly one connected component; carry other islands only in the model."""
+    line = _cut_line(axis, reach)
+    sides = [[], []]
+    cuts = 0
+    (x, y), dx, dy = axis
+    for component in _polygons(shape):
+        parts = list(split(component, line).geoms) if component.intersects(line) else [component]
+        if len(parts) > 2:
+            return None
+        cuts += len(parts) - 1
+        if cuts > 1:
+            return None
+        for part in parts:
+            sample = part.representative_point()
+            cross = dx*(sample.y-y)-dy*(sample.x-x)
+            if abs(cross) <= GRID:
+                return None
+            sides[1 if cross > 0 else 0].append(part)
+    if cuts != 1 or not all(sides):
+        return None
+    # The exact, continuous seam is checked again on the intended owners below.
+    return [union_all(parts) for parts in sides]
+
+
 def _split_on_transition(shape, owners, axis, frame, budget):
     lo_x, lo_y, hi_x, hi_y = shape.bounds
     reach = hypot(hi_x-lo_x, hi_y-lo_y) + 1
-    trial = list(split(shape, _cut_line(axis, reach)).geoms)
-    if len(trial) != 2 or any(p.area <= 0 for p in trial):
-        return None, 'not_two_pieces', None
+    trial = _cut_sides(shape, axis, reach)
+    if trial is None:
+        return None, 'multi_span_cut' if shape.geom_type == 'MultiPolygon' else 'not_two_pieces', None
     sides = [[], []]
     for name, owner in owners.items():
         # Permit numerical dust from precision-grid clipping, not a geometrically different cut.
@@ -149,7 +176,7 @@ def _split_on_transition(shape, owners, axis, frame, budget):
         return None, 'crosses_area', None
     # Use the original published edges for the simulation, not the reconstructed floating-point cut.
     pieces = [union_all([owners[key] for key in side], grid_size=GRID) for side in sides]
-    if any(p.geom_type != 'Polygon' for p in pieces) or not _same(union_all(pieces, grid_size=GRID), shape):
+    if not _same(union_all(pieces, grid_size=GRID), shape):
         return None, 'disconnected_cut', None
     spans = list(_lines(intersection(pieces[0].boundary, pieces[1].boundary, grid_size=GRID)))
     shared = linemerge(spans) if len(spans) > 1 else (spans[0] if spans else None)
@@ -162,15 +189,16 @@ def _split_on_transition(shape, owners, axis, frame, budget):
     left, top, _, height, scale = frame
     start, end = [((a/50-left)*scale, (height-1+top-b/50)*scale) for a, b in endpoints]
     rounded = _axis(LineString([start, end]))
-    actual = list(split(shape, _cut_line(rounded, reach)).geoms)
-    if len(actual) != 2 or any(p.area <= 0 for p in actual):
+    actual = _cut_sides(shape, rounded, reach)
+    if actual is None:
         return None, 'rounding_changes_cut', None
     if intersection(pieces[0], actual[0], grid_size=GRID).area < intersection(pieces[0], actual[1], grid_size=GRID).area:
         actual.reverse()
     reason, cell = _grid_verify(shape, pieces, actual, ideal, rounded, frame, budget)
     if reason:
         return None, reason, cell
-    return (pieces, sides, shared, not _same(pieces[0], actual[0])), None, None
+    islands = shape.geom_type == 'MultiPolygon' or any(p.geom_type == 'MultiPolygon' for p in pieces)
+    return (pieces, sides, shared, not _same(pieces[0], actual[0]), islands), None, None
 
 
 def plan_boundaries(target, native, fp, names):
@@ -185,7 +213,7 @@ def plan_boundaries(target, native, fp, names):
             key = keys[idx]
             part = intersection(shape, target[key], grid_size=GRID)
             if part.area > 0:
-                parts[key] = part
+                parts[key] = (_join(list(_polygons(part))) if part.geom_type == 'GeometryCollection' else part)
         return parts
 
     def show(areas):
@@ -194,50 +222,54 @@ def plan_boundaries(target, native, fp, names):
     def matched(shape, parts):
         return len(parts) == 1 and _same(shape, target[next(iter(parts))])
 
-    def search_split(shape, parts):
-        codes, examples = Counter(), {}
-        if shape.geom_type != 'Polygon':
-            codes['disconnected_segment'] += 1
-        else:
-            axes = _transition_axes(parts)
-            if not axes:
-                codes['no_straight_transition'] += 1
-            for axis in axes:
-                if not budget['cuts']:
-                    budget['limited'] = True
-                    codes['search_limit'] += 1
-                    break
-                budget['cuts'] -= 1
-                candidate, reason, cell = _split_on_transition(shape, parts, axis, fp.frame, budget)
-                if candidate is not None:
-                    return candidate, []
+    def split_options(shape, parts, codes, examples):
+        axes = _transition_axes(parts)
+        if not axes:
+            codes['no_straight_transition'] += 1
+        for axis in axes:
+            if not budget['cuts']:
+                budget['limited'] = True
+                codes['search_limit'] += 1
+                break
+            budget['cuts'] -= 1
+            candidate, reason, cell = _split_on_transition(shape, parts, axis, fp.frame, budget)
+            if candidate is not None:
+                yield candidate
+            else:
                 codes[reason] += 1
                 if cell is not None:
                     examples.setdefault(reason, cell)
-        return None, [{'reason': key, 'count': n, 'cell': examples.get(key)} for key, n in codes.most_common()]
+
+    def search_split(shape, parts):
+        codes, examples = Counter(), {}
+        candidate = next(split_options(shape, parts, codes, examples), None)
+        return candidate, [{'reason': key, 'count': n, 'cell': examples.get(key)} for key, n in codes.most_common()]
 
     working = {str(key): (shape, owners(shape)) for key, shape in sorted(native.items())}
     original = working.copy()
-    unsegmented = difference(fp.shape, union_all(list(native.values()), grid_size=GRID), grid_size=GRID).area > 0
+    unsegmented = _join(list(_polygons(difference(fp.shape, union_all(list(native.values()), grid_size=GRID), grid_size=GRID))))
     steps = []
     rejected = {}
 
     def split_step(parts_map, into, ref, candidate):
-        pieces, sides, seam, rounded = candidate
+        pieces, sides, seam, rounded, islands = candidate
         n = len(into) + 1
         refs = [f'P{n}a', f'P{n}b']
         del parts_map[ref]
         parts_map.update({r: (p, owners(p)) for r, p in zip(refs, pieces)})
         into.append({'kind': 'split', 'inputs': [ref], 'outputs': refs,
-                     'groups': [show(side) for side in sides], 'lines': _preview_lines(seam), 'grid_equivalent': rounded})
+                     'groups': [show(side) for side in sides], 'lines': _preview_lines(seam),
+                     'grid_equivalent': rounded, 'island_assumption': islands})
 
     def merge_step(parts_map, into, a, b, combined, seam, temporary):
+        inputs = (parts_map[a][0], parts_map[b][0])
         del parts_map[a], parts_map[b]
         ref = f'P{len(into)+1}'
         parts = owners(combined)
         parts_map[ref] = (combined, parts)
         into.append({'kind': 'merge', 'inputs': [a, b], 'outputs': [ref],
-                     'groups': [show(parts)], 'lines': _preview_lines(seam), 'temporary': temporary})
+                     'groups': [show(parts)], 'lines': _preview_lines(seam), 'temporary': temporary,
+                     'island_assumption': any(s.geom_type == 'MultiPolygon' for s in (combined, *inputs))})
         return ref
 
     def adjacent(a, b):
@@ -245,7 +277,22 @@ def plan_boundaries(target, native, fp, names):
         if seam.length <= 0:
             return None
         combined = union_all([a, b], grid_size=GRID)
-        return (combined, seam) if combined.geom_type == 'Polygon' else None
+        # A positive-length shared edge is always required; never bridge walls or corner contacts.
+        return combined, seam
+
+    def finish_temporary(tentative, records):
+        unmatched = next((ref for ref, (s, p) in tentative.items() if not matched(s, p)), None)
+        if unmatched is None:
+            return tentative, records
+        if len(records) >= MAX_STEPS:
+            budget['limited'] = True
+            return None
+        for candidate in split_options(*tentative[unmatched], Counter(), {}):
+            trial, edits = tentative.copy(), records.copy()
+            split_step(trial, edits, unmatched, candidate)
+            if resolved := finish_temporary(trial, edits):
+                return resolved
+        return None
 
     def temporary_sequence():
         open_refs = [key for key, (shape, parts) in working.items() if parts and not matched(shape, parts)]
@@ -271,13 +318,9 @@ def plan_boundaries(target, native, fp, names):
                     merge_step(tentative, records, *pair, True)
                 if len(tentative) != 1:
                     continue
-                while unmatched := next((ref for ref, (s, p) in tentative.items() if not matched(s, p)), None):
-                    candidate, _ = search_split(*tentative[unmatched])
-                    if candidate is None or len(records) >= MAX_STEPS:
-                        break
-                    split_step(tentative, records, unmatched, candidate)
-                if (len(tentative) == len(involved) and all(matched(s, p) for s, p in tentative.values())):
-                    return refs, tentative, records
+                resolved = finish_temporary(tentative, records)
+                if resolved and len(resolved[0]) == len(involved):
+                    return refs, *resolved
         return None
 
     while len(steps) < MAX_STEPS:
@@ -295,7 +338,8 @@ def plan_boundaries(target, native, fp, names):
             continue
         for (a, (sa, oa)), (b, (sb, ob)) in combinations(working.items(), 2):
             if (len(oa) == 1 and oa.keys() == ob.keys() and not matched(sa, oa) and not matched(sb, ob)
-                    and (merged := adjacent(sa, sb))):
+                    and (merged := adjacent(sa, sb))
+                    and (merged[0].geom_type == 'Polygon' or _same(merged[0], target[next(iter(oa))]))):
                 merge_step(working, steps, a, b, *merged, False)
                 found = True
                 break
@@ -314,13 +358,29 @@ def plan_boundaries(target, native, fp, names):
         for key in parts:
             by_area[key].append(shape)
     remaining = [key for key, shapes in by_area.items() if len(shapes) != 1 or not _same(shapes[0], target[key])]
-    complete = not remaining and not unsegmented and len(working) == len(keys)
-    marks = [{'segment': ref, 'areas': show(parts), 'protected': matched(s, parts)} for ref, (s, parts) in original.items()]
-    blockers = [{'segment': ref, 'areas': show(parts), 'checks': rejected.get(ref) or
-                 [{'reason': 'no_verified_rejoin', 'count': 1, 'cell': None}]}
-                for ref, (s, parts) in working.items() if not matched(s, parts)]
+    complete = not remaining and unsegmented.is_empty and len(working) == len(keys)
+    marks = [{'segment': ref, 'areas': show(parts), 'protected': matched(s, parts),
+              'components': sum(1 for _ in _polygons(s))} for ref, (s, parts) in original.items()]
+    blockers = []
+    map_budget = MAX_LINE_POINTS * 4
+
+    def add_blocker(ref, shape, parts, checks):
+        nonlocal map_budget
+        polygons = [rings for p in _polygons(shape) for rings in shape_rings(p)]
+        count = sum(len(ring) for polygon in polygons for ring in polygon)
+        blockers.append({'segment': ref, 'areas': show(parts), 'polygons': polygons if count <= map_budget else [],
+                         'checks': checks})
+        if count <= map_budget:
+            map_budget -= count
+
+    if not unsegmented.is_empty:
+        add_blocker(None, unsegmented, owners(unsegmented), [{'reason': 'unsegmented', 'count': 1, 'cell': None}])
+    for ref, (shape, parts) in working.items():
+        if not matched(shape, parts):
+            add_blocker(ref, shape, parts, rejected.get(ref) or [{'reason': 'no_verified_rejoin', 'count': 1, 'cell': None}])
     return {'status': ('matches' if not steps else 'planned') if complete else ('partial' if steps else 'blocked'),
             'robot_count': len(original), 'target_count': len(keys), 'projected_count': len(working),
-            'steps': steps, 'unplanned': show(remaining), 'unsegmented': unsegmented,
+            'steps': steps, 'unplanned': show(remaining), 'unsegmented': not unsegmented.is_empty,
             'inventory': marks, 'blockers': blockers,
+            'island_assumptions': any(step['island_assumption'] for step in steps),
             'limited': budget['limited'] or len(steps) == MAX_STEPS}

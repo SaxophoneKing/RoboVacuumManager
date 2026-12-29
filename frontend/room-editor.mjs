@@ -24,7 +24,7 @@ const NATIVE_LINK_STATUS = {
   current:'Comparing the published layout with the current cached robot map. Live cleaning rechecks the map.',
 };
 const PLAN_CHECKS = {
-  disconnected_segment:'The segment is disconnected.', no_straight_transition:'No straight shared transition was found inside this segment.',
+  multi_span_cut:'The line does not yield one continuous cut through a single connected component.', no_straight_transition:'No straight shared transition was found inside this segment.',
   not_two_pieces:'The proposed line does not cut the segment into exactly two pieces.',
   crosses_area:'Extending the cut would divide a Home Assistant Area.',
   disconnected_cut:'The published transition does not make one continuous cut between two connected pieces.',
@@ -32,6 +32,7 @@ const PLAN_CHECKS = {
   grid_tie:'A floor cell centre lies on the published or rounded cut.', grid_changed:'Rounding assigns a floor cell to the other side.',
   partial_cell:'Rounding changes a clipped floor cell.', no_floor_cell:'One side has no verified floor cell centre.',
   grid_limit:'The floor-grid verification limit was reached.', search_limit:'The cut-search limit was reached.',
+  unsegmented:'The robot does not report a segment label on this floor.',
   no_verified_rejoin:'No complete split/merge sequence was found for this piece.',
 };
 const SURFACE_COLOR = '#52e4ff';
@@ -60,7 +61,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         .inspector,.row{padding:8px;border:1px solid var(--divider-color);border-radius:7px;margin-bottom:6px}
         .row[data-selected=true]{border-color:var(--primary-color)}
         .row button{display:flex;align-items:center;gap:8px} .swatch{width:1em;height:1em;border-radius:3px;display:inline-block}
-        .row select,.inspector select{max-width:100%}
+        .row select,.inspector select,#native-links select{max-width:100%}
         .row[data-kind=void]{border-inline-start:4px solid #f19d19}
         .row[data-kind=overlap]{border-inline-start:4px solid #e4425f}
         #status[data-error=true]{color:var(--error-color)}
@@ -84,7 +85,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         </div>
         <p id="coverage" role="status" class="muted"></p>
         <p id="surfacestate" class="muted" hidden></p>
-        <svg id="map" aria-label="Map showing room shapes, coverage issues, and suggested surface alignments" viewBox="0 0 1 1">
+        <svg id="map" aria-label="Map showing room shapes, coverage issues, and boundary previews" viewBox="0 0 1 1">
           <image preserveAspectRatio="none"/><g id="footprint" pointer-events="none"/><g id="regions"/><g id="issues"/><g id="surface"/><g id="sketch" pointer-events="none"/>
         </svg>
         <div id="surfacechoices" class="tools" aria-label="Surface alignment suggestions" hidden></div>
@@ -107,15 +108,24 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <div id="list"></div>
         <details id="native-links">
           <summary>Robot rooms &amp; Assist</summary>
-          <p>Compare the current robot rooms with the published Home Assistant Areas. This check never commands the robot.</p>
+          <p>Check published room links or compare the current editor layout with the cached robot map. Neither check sends robot commands.</p>
           <button id="check-native" type="button">Check robot-room links</button>
           <button id="plan-native" type="button">Preview robot changes</button>
-          <section id="native-plan" hidden aria-label="Published robot room change preview">
+          <section id="division-choices" hidden aria-label="Room division review">
+            <p id="division-summary" role="status"></p>
+            <label id="division-pick-label" hidden>Compare a division on the map <select id="division-pick"></select></label>
+            <p id="division-detail" hidden></p>
+            <button id="division-keep" type="button" hidden>Keep drawn division</button>
+            <button id="division-use" type="button" hidden>Use robot division</button>
+            <button id="division-reset" type="button" hidden>Reopen kept divisions</button>
+          </section>
+          <section id="native-plan" hidden aria-label="Robot room change preview">
             <p id="native-plan-summary" role="status"></p>
             <label id="native-step-label" hidden>Show proposed change on map <select id="native-step"></select></label>
             <details><summary>Current robot segment overlaps</summary><ul id="native-plan-inventory"></ul></details>
             <section id="native-plan-blocker-box" hidden aria-label="Unresolved native boundaries">
               <p>Unresolved segments and rejected checks</p><ul id="native-plan-blockers"></ul>
+              <label id="native-block-label" hidden>Show unresolved piece on map <select id="native-block"></select></label>
             </section>
           </section>
           <p id="native-summary" role="status"></p><ul id="native-results" hidden></ul>
@@ -188,8 +198,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('native-preview').onclick=()=>void this._previewNative();
     this.q('check-native').onclick=()=>void this._inspectNative();
     this.q('plan-native').onclick=()=>void this._inspectNative(true);
-    this.q('native-step').onchange=()=>{this.q('native-pick').value='';this._render();};
-    this.q('native-pick').onchange=()=>{this.q('native-step').value='';this._render();};
+    for(const id of ['native-step','native-pick','native-block','division-pick']){
+      this.q(id).onchange=()=>{this._showNativeLayer(id);this._render();};
+    }
+    this.q('division-keep').onclick=()=>this._keepDivision();
+    this.q('division-use').onclick=()=>void this._applyDivision();
+    this.q('division-reset').onclick=()=>{this._keptDivisions?.clear();this._render();};
     this.q('native-links').ontoggle=()=>this._render();
     this.q('native-adopt').onclick=()=>void this._adoptNative();
   }
@@ -200,7 +214,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       selected:this.selected,replace:this.replaceLayout};
     const observed=this._mapState();
     this._seenMap=observed;
-    this.surfaceHints=[];this._native=null;this._loading=true;this._setStatus('Loading the configured robot map…');this._render();
+    this.surfaceHints=[];this._native=null;this._division=null;this._keptDivisions=new Set();this._loading=true;this._setStatus('Loading the configured robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -526,18 +540,73 @@ class VacuumManagerRoomEditor extends HTMLElement {
         this._setStatus(traced&&!traced.area_id?'Assign this room in Selected on map to include all traversable patches inside its outline at once.':
           winner?(winner.area_id?`Overlap assigned to ${this._roomName(winner)} in the draft.`:
             'Overlap cleared. Assign a Home Assistant Area to the selected room before publishing.'):
+          args.action==='division_apply'?'Robot division applied to the draft only. Use Undo edit to revert or Review layout to publish.':
           args.action==='native_adopt'?'Native outline applied to the draft. The Area assignment was kept. Review coverage or use Undo edit.':
           args.action==='surface_apply'?'Surface alignment applied to the draft. Use Undo edit to revert it or Review layout to publish.':
           'Draft updated. No Home Assistant Areas or robot settings were changed.');
       };
     });
   }
+  _showNativeLayer(active){
+    for(const id of ['native-step','native-pick','native-block','division-pick']){
+      if(id!==active)this.q(id).value='';
+    }
+  }
   async _inspectNative(plan=false){
+    if(plan)return this._reviewDivisions();
     this._native=null;
     await this._perform(async()=>{
-      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/native_links',...(plan?{plan_boundaries:true}:{})});
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/native_links'});
       return ()=>{this._native=result;this._setStatus('Checked the cached robot map. Nothing was written.');};
     },true);
+  }
+  async _reviewDivisions(afterEdit=false){
+    if(!this._editable()||!this.canPublish||this.mode||this.pending||this.review)return;
+    this._division=null;
+    await this._perform(async()=>{
+      const binding={regions:this.regions,plans:this.newRooms,signature:this._data.signature,
+        footprint:this._source.identity,revision:this._data.layout?.revision||0};
+      const data=await this._call('draft',this.regions,this.newRooms,{action:'division_review'});
+      return ()=>{
+        this._division={binding,data};
+        this._showNativeLayer('division-pick');
+        if(!afterEdit)this._setStatus('Compared the editor layout with the cached robot map. Nothing was written.');
+      };
+    });
+  }
+  _currentDivision(){
+    const review=this._division,b=review?.binding;
+    if(!b||this.stale||this._needsRefresh||this.mode||this.pending||this.review||!this.q('native-links').open||
+      b.regions!==this.regions||b.plans!==this.newRooms||b.signature!==this._data?.signature||
+      b.footprint!==this._source?.identity||b.revision!==(this._data?.layout?.revision||0))return null;
+    return review.data;
+  }
+  _divisionChoice(){
+    const data=this._currentDivision();
+    if(!data)return null;
+    const id=this.q('division-pick').value;
+    return data.suggestions.find(s=>s.id===id&&!this._keptDivisions?.has(id));
+  }
+  _keepDivision(){
+    const pick=this._divisionChoice();
+    if(!pick||!this._editable())return;
+    (this._keptDivisions??=new Set()).add(pick.id);
+    this.q('division-pick').value='';
+    this._setStatus('Kept the drawn division for this review. The preview still plans toward that boundary.');
+    this._render();
+  }
+  async _applyDivision(){
+    const pick=this._divisionChoice();
+    if(!pick||!this._editable())return;
+    const prior=this.regions,gen=this._generation;
+    await this._update(prior,this.newRooms,{action:'division_apply',division_choice:pick.id},this.selected);
+    if(gen!==this._generation)return;
+    if(this.regions!==prior)await this._reviewDivisions(true);
+    else {
+      // Rejected/stale choices must be requested again before applying.
+      this._division=null;
+      this._render();
+    }
   }
   _nativeOutline(){
     const data=this._native;
@@ -554,31 +623,59 @@ class VacuumManagerRoomEditor extends HTMLElement {
       native_segment:outline.id,native_outline_key:outline.outline_key},room.id);
   }
   _nativePlanStep(){
-    const data=this._native,plan=data?.boundary_plan;
-    if(!plan||this.dirty||this.stale||this._needsRefresh||!this.q('native-links').open||
-      data.footprint!==this._source?.identity||data.signature!==this._data?.signature||
-      data.revision!==(this._data?.layout?.revision||0))return null;
+    const plan=this._currentDivision()?.boundary_plan;
+    if(!plan)return null;
     const value=this.q('native-step').value;
-    return value===''?null:plan.steps[Number(value)]||null;
+    return value!==''?plan.steps[Number(value)]||null:null;
   }
-  _renderNativePlan(data,stale){
+  _renderDivision(data,editBlocked){
+    const section=this.q('division-choices'),picker=this.q('division-pick');
+    section.hidden=!data;
+    if(!data)return;
+    const options=data.suggestions.filter(s=>!this._keptDivisions?.has(s.id));
+    const stamp=options.map(s=>s.id).join(':');
+    if(picker._rendered!==data||picker._stamp!==stamp){
+      const old=picker.value;
+      picker._rendered=data;picker._stamp=stamp;
+      picker.replaceChildren(option('','Choose a division…'),...options.map((s,i)=>option(s.id,`${i+1}. ${s.from_name} → ${s.to_name}`)));
+      if(options.some(s=>s.id===old))picker.value=old;
+      else if(options.length===1&&!this.q('native-step').value&&!this.q('native-block').value&&!this.q('native-pick').value)picker.value=options[0].id;
+    }
+    const selected=this._divisionChoice(),kept=data.suggestions.length-options.length;
+    this.q('division-pick-label').hidden=!options.length;
+    this.q('division-summary').textContent=(options.length?`${options.length} nearby robot divider alternative(s). The drawn layout stays the default.`:
+      'No unreviewed local divider alternative. The preview still follows the drawn layout.')+
+      (kept?` ${kept} kept as drawn in this session.`:'')+(data.suggestions_limited?' The suggestion search reached its limit.':'');
+    this.q('division-detail').hidden=!selected;
+    this.q('division-detail').textContent=selected?`White dashed: drawn division. Magenta: robot division. Orange shading: only the floor that would move from ${selected.from_name} to ${selected.to_name}.`:'';
+    picker.disabled=editBlocked;
+    for(const id of ['division-keep','division-use']){
+      this.q(id).hidden=!selected;this.q(id).disabled=editBlocked;
+    }
+    this.q('division-reset').hidden=!kept;this.q('division-reset').disabled=editBlocked;
+  }
+  _renderNativePlan(data,editBlocked){
     const button=this.q('plan-native');
-    button.disabled=this.q('check-native').disabled||Boolean(this.dirty||this.mode||this.pending||this.review);
-    button.title=this.dirty?'Uses the published layout, not a draft. Save intended edits or reload the published layout.':'';
-    const plan=data?.boundary_plan,panel=this.q('native-plan'),picker=this.q('native-step');
-    panel.hidden=!plan||Boolean(stale)||this.dirty;
+    button.disabled=editBlocked||!this.canPublish||Boolean(this.review);
+    button.title=this.canPublish?'':'Resolve coverage and assign all traversable floor before comparing divisions.';
+    const plan=data?.boundary_plan,panel=this.q('native-plan'),picker=this.q('native-step'),block=this.q('native-block');
+    panel.hidden=!plan;
     if(panel.hidden)return;
+    picker.disabled=block.disabled=editBlocked;
     if(picker._rendered!==plan){
       picker._rendered=plan;
-      const ref=id=>/^\d+$/.test(id)?`segment ${id}`:`preview part ${id}`;
+      const ref=id=>id===null?'Unsegmented floor':/^\d+$/.test(id)?`segment ${id}`:`preview part ${id}`;
       picker.replaceChildren(option('','Choose a step…'),...plan.steps.map((step,i)=>option(String(i),
-        step.kind==='split'?`${i+1}. Split ${ref(step.inputs[0])}: ${step.groups.map(g=>g.join(' + ')).join(' | ')}${step.grid_equivalent?' (same floor-cell assignments)':''}`:
-          `${i+1}. ${step.temporary?'Temporary merge':'Merge'} ${step.inputs.map(ref).join(' and ')} → ${step.groups[0].join(' + ')}`)));
+        step.kind==='split'?`${i+1}. Split ${ref(step.inputs[0])}: ${step.groups.map(g=>g.join(' + ')).join(' | ')}${step.grid_equivalent?' (same floor-cell assignments)':''}${step.island_assumption?' (islands: simulation only)':''}`:
+          `${i+1}. ${step.temporary?'Temporary merge':'Merge'} ${step.inputs.map(ref).join(' and ')} → ${step.groups[0].join(' + ')}${step.island_assumption?' (islands: simulation only)':''}`)));
       const row=text=>{const li=document.createElement('li');li.textContent=text;return li;};
       this.q('native-plan-inventory').replaceChildren(...(plan.inventory||[]).map(entry=>row(
-        `Robot segment ${entry.segment}: ${entry.areas.join(', ')||'No Area overlap'}${entry.protected?' (already matches; protected)':''}.`)));
+        `Robot segment ${entry.segment}: ${entry.areas.join(', ')||'No Area overlap'}${entry.components>1?` · ${entry.components} separated components`:''}${entry.protected?' (already matches; protected)':''}.`)));
       const blockers=plan.blockers||[];
       this.q('native-plan-blocker-box').hidden=!blockers.length;
+      block.replaceChildren(option('','Choose a piece…'),...blockers.flatMap((entry,i)=>entry.polygons?.length?
+        [option(String(i),`${ref(entry.segment)} (${entry.areas.join(', ')||'unassigned'})`)]:[]));
+      this.q('native-block-label').hidden=block.options.length<=1;
       this.q('native-plan-blockers').replaceChildren(...blockers.map(entry=>{
         const checks=entry.checks.map(({reason,count,cell})=>{
           const where=cell?` Example: grid column ${cell.column}, row ${cell.row} (from top left).`:'';
@@ -588,10 +685,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }));
     }
     this.q('native-step-label').hidden=!plan.steps.length;
-    this.q('native-plan-summary').textContent=`${plan.robot_count} current robot segments; ${plan.target_count} published Areas; ${plan.projected_count} after ${plan.steps.length} simulated edit(s). `+
+    this.q('native-plan-summary').textContent=`${plan.robot_count} current robot segments; ${plan.target_count} ${this.dirty?'draft':'Home Assistant'} Areas; ${plan.projected_count} after ${plan.steps.length} simulated edit(s). `+
       (plan.status==='matches'?'The robot already matches one-to-one.':plan.status==='planned'?'The simulation reaches one segment per Area and preserves intended floor-cell assignments.':
         `No complete match is planned. ${plan.unplanned.length?'Unresolved Areas: '+plan.unplanned.join(', ')+'. ':''}`)+
       (plan.unsegmented?' Some traversable floor has no native segment.':'')+
+      (plan.island_assumptions?' One or more steps assume how detached floor would keep its label; firmware behavior is unverified.':'')+
       (plan.limited?' The preview reached its planning limit.':'')+
       ' Preview only. No edits sent. Later steps must be recalculated from the robot’s actual map.';
   }
@@ -624,7 +722,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const adopt=this.q('native-adopt');
     adopt.hidden=!this._nativeOutline()||this.stale||this.replaceLayout;
     adopt.disabled=editBlocked||!chosen;
-    this._renderNativePlan(data,stale);
+    const division=this._currentDivision();
+    this._renderDivision(division,editBlocked);
+    this._renderNativePlan(division,editBlocked);
   }
   async _previewNative(){
     if(!this.review||!this._publishable())return;
@@ -715,6 +815,22 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(native){
       const preview=this._path(native.polygons,'#ff79da',.25,false);
       preview.setAttribute('stroke-dasharray','6 4');sketch.append(preview);
+    }
+    const comparison=this._currentDivision();
+    const unresolved=comparison?this.q('native-block').value:'';
+    if(unresolved!==''){
+      const patch=comparison.boundary_plan.blockers[Number(unresolved)]?.polygons;
+      if(patch?.length){
+        const edge=this._path(patch,'#ee853b',.32,false);
+        edge.setAttribute('pointer-events','none');sketch.append(edge);
+      }
+    }
+    const choice=this._divisionChoice();
+    if(choice){
+      const patch=this._path(choice.patch,'#ee853b',.58,false);
+      patch.setAttribute('stroke','none');patch.setAttribute('pointer-events','none');sketch.append(patch);
+      for(const line of choice.drawn)sketch.append(this._surfaceLine(line,'white',4,true));
+      for(const line of choice.robot)sketch.append(this._surfaceLine(line,'#ff79da',4,false));
     }
     const boundaryStep=!this.mode&&!this.review&&!this.pending&&this._nativePlanStep();
     if(boundaryStep){

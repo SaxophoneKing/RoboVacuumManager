@@ -162,4 +162,55 @@ class NativeBoundaryPlanTests(unittest.TestCase):
         self.assertEqual(result['status'], 'planned')
         self.assertEqual((result['robot_count'], result['target_count'], result['projected_count']), (5, 9, 9))
         self.assertEqual(len(result['steps']), 4)
+        islands = [box(x, 24, x+4, 28) for x in (0, 16, 32)]
+        extended = {**targets, **{key: targets[key].union(island)
+                                  for key, island in zip(('kitchen', 'hall', 'entry'), islands)}}
+        result = plan(extended, {1: lower, 2: upper, **{i: main.union(island)
+                      for i, main, island in zip((3, 4, 5), (a, b, c), islands)}})
+        self.assertEqual(result['status'], 'planned')
+        self.assertEqual((result['robot_count'], result['target_count'], result['projected_count']), (5, 9, 9))
+        self.assertTrue(result['island_assumptions'])
         self.assertFalse({'1', '2'} & {r for step in result['steps'] for r in step['inputs']})
+
+    def test_one_continuous_diagonal_cut_can_keep_an_existing_island(self):
+        main, island = box(0, 0, 16, 16), box(0, 24, 4, 28)
+        left = Polygon([(0, 0), (6.21, 0), (13.06, 16), (0, 16)])
+        result = plan({'kitchen': left.union(island), 'dining': main.difference(left)}, {3: main.union(island)})
+        self.assertEqual(result['status'], 'planned')
+        self.assertTrue(result['island_assumptions'])
+        self.assertTrue(result['steps'][0]['island_assumption'])
+        self.assertEqual(result['inventory'][0]['components'], 2)
+        self.assertEqual(result['steps'][0]['inputs'], ['3'])
+        self.assertEqual(len(result['steps'][0]['lines']), 1)
+        self.assertLessEqual(max(p['y'] for p in result['steps'][0]['lines'][0]), 16)
+        self.assertFalse(result['blockers'])
+
+    def test_disconnected_label_does_not_invent_a_cut_when_areas_do_not_share_an_edge(self):
+        a, b = box(0, 0, 8, 8), box(12, 0, 20, 8)
+        result = plan({'a': a, 'b': b}, {3: a.union(b)})
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['steps'], [])
+        self.assertEqual(result['blockers'][0]['checks'][0]['reason'], 'no_straight_transition')
+        self.assertEqual(len(result['blockers'][0]['polygons']), 2)
+
+    def test_one_line_through_two_islands_is_not_one_continuous_robot_cut(self):
+        main, island = box(0, 0, 24, 8), box(0, 12, 24, 20)
+        floor = main.union(island)
+        south_west = floor.intersection(box(0, 0, 12, 20))
+        result = plan({'a': south_west, 'b': floor.difference(south_west)}, {3: floor})
+        self.assertEqual(result['steps'], [])
+        self.assertEqual(result['blockers'][0]['checks'][0]['reason'], 'multi_span_cut')
+
+    def test_mid_hall_divider_after_three_way_split_and_detached_floor(self):
+        floor, island = box(0, 0, 24, 24), box(28, 16, 32, 20)
+        hall = box(0, 0, 24, 12)
+        entry = box(0, 12, 12, 24)
+        living = box(12, 12, 24, 24).union(island)
+        # Segment 5 also owns an arbitrary piece of Hallway. The true Hallway
+        # transition must be split first; then the mid-Hallway line can be removed.
+        result = plan({'hall': hall, 'entry': entry, 'living': living},
+                      {4: box(0, 0, 24, 4), 5: floor.difference(box(0, 0, 24, 4)).union(island)})
+        self.assertEqual(result['status'], 'planned')
+        self.assertEqual([s['kind'] for s in result['steps']], ['split', 'split', 'merge'])
+        self.assertEqual(result['steps'][-1]['groups'], [['Hall']])
+        self.assertIn('4', result['steps'][-1]['inputs'])
