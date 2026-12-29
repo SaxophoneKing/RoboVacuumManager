@@ -56,7 +56,7 @@ def _is_status(data):
             and type(data.get('battery')) is int and 0 <= data['battery'] <= 100)
 
 
-async def probe_lan_status(device, api, *, timeout=_TIMEOUT):
+async def probe_lan_status(device, api, *, timeout=_TIMEOUT, require_docked=False):
     """Subscribe, publish exactly once if ready, then accept only matching status.
 
     Never call the wrapper's RPC, subscription, connect, or close methods.
@@ -105,7 +105,11 @@ async def probe_lan_status(device, api, *, timeout=_TIMEOUT):
             if type(received_id) is not int or received_id != request_id:
                 return
             if decoded.api_error is None and _is_status(decoded.data):
-                reply.set_result(received_id)
+                status = decoded.data[0] if isinstance(decoded.data, list) else decoded.data
+                # V1 states 8 and 100 are charging and charge complete.
+                # The hardware test is stricter than the normal read-only probe.
+                reply.set_result((received_id, not require_docked or (
+                    status['state'] in (8, 100) and status.get('in_cleaning', 0) == 0)))
             else:
                 non_status_reply = True
         except Exception:
@@ -128,7 +132,8 @@ async def probe_lan_status(device, api, *, timeout=_TIMEOUT):
                 if not existing_session():
                     return LanProbeResult('disconnected', send_attempts, request_id)
                 await asyncio.wait((reply,), timeout=_SESSION_CHECK_INTERVAL)
-            return LanProbeResult('matched', send_attempts, request_id, reply.result())
+            reply_id, allowed = reply.result()
+            return LanProbeResult('matched' if allowed else 'not_docked', send_attempts, request_id, reply_id)
     except TimeoutError:
         if not send_attempts:
             return LanProbeResult('not_sent')

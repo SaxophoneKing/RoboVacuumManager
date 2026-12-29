@@ -1,5 +1,5 @@
 """Administrator room editor backed by the cached Roborock map and local storage."""
-from asyncio import Lock
+from asyncio import Lock, sleep
 from base64 import b64encode
 from dataclasses import asdict, replace
 import hashlib
@@ -18,9 +18,11 @@ from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
+from .native_divide_test import CONFIRM, TEST_KEY, divide_baseline, verify_divide
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
 from .roborock_lan_probe import LanProbeResult, load_bindings, probe_lan_status
+from .roborock_lan_split import connected_split_port, send_lan_split
 from .robot_room_draft import (
     prepare_assigned as prepare_robot_assignments,
     prepare_save as prepare_robot_draft, preview as preview_robot_draft,
@@ -432,14 +434,16 @@ async def _publish_robot_draft(hass, connection, msg, saved, snap, binding):
             layout = {'schema': 3, 'signature': ctx['signature'], 'size': list(fp.size),
                       'footprint': fp.identity, 'regions': regions, 'revision': old.get('revision', 0) + 1,
                       'space_calibration': ctx['legacy_signature'], 'robot_draft_revision': saved['revision'],
-                      'native_sync': 'unconfirmed' if old.get('native_sync') == 'unconfirmed' else 'not_requested'}
+                      'native_sync': 'unconfirmed' if old.get('native_sync') == 'unconfirmed' else 'not_requested',
+                      **({TEST_KEY: old[TEST_KEY]} if TEST_KEY in old else {})}
             await store.async_save(layout)
         except Exception:
             if created:
                 raise ValueError('Publish was not confirmed. Some new Areas may have been created. Reload and select any existing Areas before retrying.') from None
             raise
     return {'regions': regions, 'new_rooms': [], 'published_revision': layout['revision'],
-            'published': True, 'native_sync': layout['native_sync'], **_area_catalog(*_choices(hass))}
+            'published': True, 'native_sync': layout['native_sync'], TEST_KEY: layout.get(TEST_KEY),
+            **_area_catalog(*_choices(hass))}
 
 
 def _reported_room_names(records):
@@ -457,35 +461,131 @@ def _reported_room_names(records):
     return names
 
 
-async def _native_preflight(hass, connection, msg, snap, binding):
-    # Use Core's existing configured transport; no extra credentials, direct server
-    # login, map selection, or map-edit command. _refresh_map requires discovery done.
+async def _fresh_native_review(hass, connection, msg, snap, binding, layout):
+    # Use Core's normal read path. It does not send an edit or select a floor
+    # once discovery is complete. The Divide write itself is direct LAN only.
     from .space_api import _coordinator, _refresh_map
 
+    if not layout.get('regions'):
+        raise ValueError('Publish a local layout before checking native sync.')
+    if layout.get('revision') != msg.get('published_revision'):
+        raise ValueError('The published layout changed. Reload before checking native sync.')
+    await _refresh_map(hass, snap)
+    fresh_binding = _context(hass, connection)
+    if fresh_binding != binding:
+        raise ValueError('The configured robot, active map, or calibration changed. Reload before checking sync.')
+    fresh = await _snapshot(hass, *fresh_binding)
+    if (fresh['flag'] != snap['flag'] or not _same_frame(fresh, layout)
+            or layout.get('footprint') != fresh['footprint'].identity
+            or layout.get('space_calibration') != fresh['context']['legacy_signature']):
+        raise ValueError('The refreshed map or footprint no longer matches the published layout. No Divide was sent.')
+    coord = _coordinator(hass, fresh['selected'])
+    observed = _reported_room_names(getattr(coord.properties_api.home, 'current_rooms', ()))
+    areas, floors = _choices(hass)
+
+    def review():
+        report = published_preflight(fresh, layout, areas, floors, observed)
+        return report, divide_baseline(fresh, layout, areas, floors, report)
+
+    report, baseline = await hass.async_add_executor_job(review)
+    if _context(hass, connection) != binding or _choices(hass) != (areas, floors):
+        raise ValueError('The binding or Area catalog changed during the sync check. Reload and try again.')
+    _source(hass, fresh)
+    report[TEST_KEY] = layout.get(TEST_KEY)
+    report['divide_test_stamp'] = baseline.stamp if baseline else None
+    return report, baseline, fresh, coord, areas, floors
+
+
+async def _native_preflight(hass, connection, msg, snap, binding):
     store, lock = hass.data[_KEY]
     async with lock:
         layout = await store.async_load() or {}
-        if not layout.get('regions'):
-            raise ValueError('Publish a local layout before checking native sync.')
-        if layout.get('revision') != msg.get('published_revision'):
-            raise ValueError('The published layout changed. Reload before checking native sync.')
-        await _refresh_map(hass, snap)
-        fresh_binding = _context(hass, connection)
-        if fresh_binding != binding:
-            raise ValueError('The configured robot, active map, or calibration changed. Reload before checking sync.')
-        fresh = await _snapshot(hass, *fresh_binding)
-        if (fresh['flag'] != snap['flag'] or not _same_frame(fresh, layout)
-                or layout.get('footprint') != fresh['footprint'].identity
-                or layout.get('space_calibration') != fresh['context']['legacy_signature']):
-            raise ValueError('The refreshed map or footprint no longer matches the published layout. Nothing was changed.')
-        coord = _coordinator(hass, fresh['selected'])
-        observed = _reported_room_names(getattr(coord.properties_api.home, 'current_rooms', ()))
-        areas, floors = _choices(hass)
-        result = await hass.async_add_executor_job(published_preflight, fresh, layout, areas, floors, observed)
-        if _context(hass, connection) != binding or _choices(hass) != (areas, floors):
-            raise ValueError('The binding or Area catalog changed during the sync check. Reload and try again.')
-        _source(hass, fresh)
-        return result
+        report, *_ = await _fresh_native_review(hass, connection, msg, snap, binding, layout)
+    return report
+
+
+def _docked(hass, selected):
+    return getattr(hass.states.get(selected.entity_id), 'state', None) == 'docked'
+
+
+async def _read_divide_result(hass, connection, fresh, baseline, dry, binding):
+    from .space_api import _refresh_map
+
+    # Read only; a save may not appear on the first refresh. Never issue a
+    # second write, including if the write reply timed out or was refused.
+    outcome = {'state': 'unavailable'}
+    snapshot = fresh
+    for delay in (1, 3):
+        await sleep(delay)
+        try:
+            if _context(hass, connection) != binding:
+                return {'state': 'map_changed'}
+            await _refresh_map(hass, snapshot)
+            snapshot = await _snapshot(hass, *binding)
+            check = await hass.async_add_executor_job(verify_divide, fresh, snapshot, baseline, dry)
+            _source(hass, snapshot)
+            if check['state'] in ('verified', 'map_changed'):
+                return check
+            # Do not overwrite an unexpected partition with 'unchanged'.
+            if outcome['state'] != 'unexpected':
+                outcome = check
+        except Exception:
+            continue
+    return outcome
+
+
+async def _test_native_divide(hass, connection, msg, saved, snap, binding):
+    if msg.get('build_id') != BUILD_ID or msg.get('confirmation') != CONFIRM:
+        raise ValueError('Reload the editor and explicitly confirm the one-time Divide test. No Divide was sent.')
+    store, lock = hass.data[_KEY]
+    lan_lock = hass.data[_LAN_RPC_KEY]
+    if lan_lock.locked():
+        raise ValueError('Another LAN operation is running. No Divide was sent.')
+    async with lan_lock, lock:
+        layout = await store.async_load() or {}
+        if layout.get(TEST_KEY):
+            raise ValueError('This installation already recorded a Divide test. No second Divide will be sent.')
+        if not _from_draft(layout, saved) or not _docked(hass, snap['selected']):
+            raise ValueError('The current draft must be published and the vacuum docked. No Divide was sent.')
+        report, baseline, fresh, coord, areas, floors = await _fresh_native_review(
+            hass, connection, msg, snap, binding, layout)
+        dry = report['split_dry_run']
+        if baseline is None or msg.get('divide_test_stamp') != baseline.stamp:
+            raise ValueError('The verified candidate changed or is unavailable. Run Check native sync again. No Divide was sent.')
+        api = await hass.async_add_executor_job(load_bindings)
+        device = coord.device
+        session = connected_split_port(device, api)
+        if session is None or (await probe_lan_status(device, api, require_docked=True)).state != 'matched':
+            raise ValueError('The docked vacuum did not confirm direct LAN status. No Divide was sent.')
+
+        def guard():
+            if (_context(hass, connection) != binding or not _docked(hass, fresh['selected'])
+                    or _choices(hass) != (areas, floors)
+                    or select_v1_coordinator(*_upstream(hass, fresh['selected'])) is not coord
+                    or coord.device is not device):
+                return False
+            _source(hass, fresh)
+            return True
+
+        if not session[2]() or not guard():
+            raise ValueError('The robot, map or direct session changed. No Divide was sent.')
+        # Durably reserve the attempt before the socket call. A restart,
+        # cancellation or lost browser reply cannot arm a duplicate send.
+        pending = {TEST_KEY: {'state': 'pending', 'published_revision': dry['published_revision'],
+                               'segment': dry['segment']}, 'native_sync': 'unconfirmed'}
+        await store.async_save({**layout, **pending})
+        result, attempts, request_id = await send_lan_split(session, api, dry, guard)
+        if not attempts and result.status == 'not_sent':
+            await store.async_save(layout)
+            return {**asdict(result), 'send_attempts': 0, 'readback': {'state': 'not_needed'}}
+        readback = await _read_divide_result(hass, connection, fresh, baseline, dry, binding)
+        receipt = {**asdict(result), 'state': 'complete', 'send_attempts': attempts, 'request_id': request_id,
+                   'published_revision': dry['published_revision'], 'segment': dry['segment'], 'readback': readback}
+        resolved = (readback['state'] == 'verified' or
+                    (result.status == 'refused' and not result.retry_ack_seen and readback['state'] == 'unchanged'))
+        await store.async_save({**layout, TEST_KEY: receipt,
+                                'native_sync': layout.get('native_sync', 'not_requested') if resolved else 'unconfirmed'})
+        return receipt
 
 
 @websocket_api.websocket_command({vol.Required('type'): f'{DOMAIN}/room_layout/lan_session'})
@@ -566,6 +666,9 @@ def _check_robot_publish(fp, saved, areas, floors):
     vol.Optional('footprint'): str,
     vol.Optional('revision'): int,
     vol.Optional('published_revision'): int,
+    vol.Optional('build_id'): str,
+    vol.Optional('confirmation'): str,
+    vol.Optional('divide_test_stamp'): str,
     vol.Optional('regions'): list,
     vol.Optional('new_rooms'): list,
     vol.Optional('first'): str,
@@ -602,6 +705,7 @@ async def robot_room_draft(hass, connection, msg):
                 result = {'build_id': BUILD_ID, 'map_entity': context['map_entity'], 'signature': signature,
                           'revision': revision, 'stale': stale, 'regions': regions, 'new_rooms': new_rooms,
                           'published_revision': published_layout.get('revision', 0), 'published': published,
+                          TEST_KEY: published_layout.get(TEST_KEY),
                           'source': {'size': list(fp.size), 'identity': fp.identity, 'unresolved': fp.unresolved,
                                      'surface_id': fp.surface_id, 'outline': shape_rings(fp.shape),
                                      'image': b64encode(fp.png).decode('ascii')}}
@@ -643,9 +747,11 @@ async def robot_room_draft(hass, connection, msg):
                     result = await _publish_robot_draft(hass, connection, msg, saved, snap, binding)
                 elif action == 'native_preflight':
                     result = await _native_preflight(hass, connection, msg, snap, binding)
+                elif action == 'native_divide_test':
+                    result = await _test_native_divide(hass, connection, msg, saved, snap, binding)
                 else:
                     raise ValueError('Unknown robot-map draft operation.')
-            if action not in ('publish', 'native_preflight'):
+            if action not in ('publish', 'native_preflight', 'native_divide_test'):
                 _source(hass, snap)
             if action == 'save':
                 await store.async_save(result)

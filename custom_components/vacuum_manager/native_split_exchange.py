@@ -1,4 +1,4 @@
-"""Offline-tested V1 divide exchange contract; no live adapter or HA entry point."""
+"""Single-send V1 divide exchange contract."""
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -6,7 +6,7 @@ from typing import Literal, Protocol
 
 
 class LocalSplitPort(Protocol):
-    """An injected, ready, single local session; only test doubles are supplied.
+    """An injected, ready, single local session; the caller supplies the port.
 
     Deliver all decoded envelopes on the calling event loop, in receive order,
     including multiple replies for one ID. Return an idempotent, non-raising
@@ -61,7 +61,7 @@ def _split_request(preflight: Mapping, request_id: int) -> dict:
 async def exchange_native_split(
     port: LocalSplitPort, preflight: Mapping, *, request_id: int, timeout: float = 15.0
 ) -> SplitExchangeResult:
-    """Exercise a single-send divide against an injected port, not a live client.
+    """Run a single-send divide exchange against an injected port.
 
     The caller owns fresh ID allocation for the session. Geometry, map identity,
     authorization, dispatch serialization and map read-back are separate gates;

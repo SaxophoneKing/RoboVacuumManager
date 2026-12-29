@@ -61,5 +61,5 @@ def split_dry_run(snap, layout, diagnostic, native):
             'published_revision': layout['revision'], 'segment': segment, 'verification': verification,
             'endpoints_mm': [list(p) for p in ends],
             # Wrapper confirmed in the public LocalRock 4351a7d encoder. This
-            # is display data only, not an HA action or a transport request.
+            # is preview data only; dispatch requires a separate confirmed action.
             'payload': {'method': 'split_segment', 'params': {'data': [segment, *ends[0], *ends[1]], 'need_retry': 1}}}

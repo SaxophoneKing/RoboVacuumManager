@@ -11,7 +11,7 @@ class FakeElement {
   get options(){return this.children;}
   focus(){}
 }
-function editor(){
+function editor(confirm=()=>true){
   let element;
   const assets=readFileSync(new URL('../custom_components/vacuum_manager/www/vacuum-manager-rooms.js',import.meta.url),'utf8');
   runInNewContext(assets,{
@@ -19,7 +19,7 @@ function editor(){
     customElements:{get:()=>null,define:(name,cls)=>{element=cls;}},
     document:{createElement:tag=>new FakeElement(tag),createElementNS:(_,tag)=>new FakeElement(tag)},
     Option:class {constructor(label,value){Object.assign(this,{label,value});}},
-    atob,Blob,crypto:globalThis.crypto,window:{confirm:()=>true},URL:{createObjectURL:()=> 'blob:fixture',revokeObjectURL:()=>{}},
+    atob,Blob,crypto:globalThis.crypto,window:{confirm},URL:{createObjectURL:()=> 'blob:fixture',revokeObjectURL:()=>{}},
     Image:class {naturalWidth=12;naturalHeight=10;async decode(){}},
   });
   const e=Object.create(element.prototype);
@@ -31,8 +31,8 @@ function editor(){
 const outline=[[[{x:0,y:0},{x:6,y:0},{x:6,y:6},{x:0,y:6}]]];
 const clipped=[[[{x:0,y:0},{x:4,y:0},{x:4,y:6},{x:0,y:6}]]];
 
-function draftEditor() {
-  const e=editor(),nodes=new Map(),calls=[];
+function draftEditor(confirm) {
+  const e=editor(confirm),nodes=new Map(),calls=[];
   Object.assign(e,{_data:{signature:'frame',revision:0},_size:[12,10],
     _source:{identity:'footprint',outline,unresolved:0,surfaceId:'scan'},regions:[],newRooms:[],points:[],undo:[],dirty:false});
   e.q=id=>{
@@ -488,4 +488,37 @@ test('LAN RPC never shows a pass from bad evidence or dispatches for a non-admin
   e._hass.user.is_admin=false;
   await e._testLanRpc();
   assert.equal(calls,4);
+});
+
+test('the one-time Divide test requires valid LAN evidence and explicit confirmation',async()=>{
+  let approved=false, text;
+  const {e,calls}=draftEditor(message=>{text=message;return approved;});
+  await e._loadRobot();
+  e._data.published=true;
+  const dry={status:'ready',map_flag:0,map_index:1,published_revision:7,segment:3,endpoints_mm:[[10,20],[30,40]]};
+  e._nativeReport={revision:7,native_divide_test:null,divide_test_stamp:'fixture',split_dry_run:dry};
+  e._renderNative=()=>e._renderDivideTest();
+  const receipt={state:'complete',status:'unknown',retry_ack_seen:true,send_attempts:1,request_id:6,
+    readback:{state:'verified',segments:[3,8],cells_compared:21}};
+  let finish;
+  e._hass.callWS=msg=>{calls.push(msg);return new Promise(resolve=>{finish=resolve;});};
+  const originalCount=calls.length;
+  await e._testNativeDivide();
+  assert.equal(text,undefined);
+  e._lanRpc={state:'matched',send_attempts:1,reply_id:5,request_id:5};
+  await e._testNativeDivide();
+  assert.match(text,/ONE real Divide.*\n\nMap flag 0, V1 index 1, layout 7, segment 3\n\(10, 20\) → \(30, 40\) mm/);
+  assert.equal(calls.length,originalCount);
+  approved=true;
+  const waiting=e._testNativeDivide();
+  assert.equal(e.q('native-divide-test').disabled,true);
+  await e._testNativeDivide();
+  assert.equal(calls.length,originalCount+1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),{type:'vacuum_manager/room_layout/robot_draft',
+    action:'native_divide_test',signature:'frame',footprint:'footprint',revision:0,build_id:e.testBuild,
+    published_revision:7,divide_test_stamp:'fixture',confirmation:'SEND ONE DIVIDE'});
+  finish(receipt);
+  await waiting;
+  assert.match(e.q('native-divide-result').textContent,/retry acknowledgment seen.*no recognized terminal reply.*intended split verified.*segments 3 and 8/);
+  assert.equal(e.q('native-divide-test').disabled,true);
 });

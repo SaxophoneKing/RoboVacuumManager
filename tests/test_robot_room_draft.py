@@ -216,7 +216,7 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         self.hass = S(data={api._KEY: (self.published, Lock()), api._DRAFT_KEY: (self.private, Lock())},
                       async_add_executor_job=self.job)
         self.enterContext(patch.object(api, '_context', return_value=({'map_entity': 'image.fixture'}, None, None)))
-        self.enterContext(patch.object(api, '_snapshot', return_value=self.snap))
+        self.snapshot = self.enterContext(patch.object(api, '_snapshot', return_value=self.snap))
         self.source = self.enterContext(patch.object(api, '_source'))
         self.enterContext(patch.object(api, '_choices', side_effect=lambda *_: (dict(self.areas), dict(self.floors))))
         self.enterContext(patch.object(api.ar, 'async_get', return_value=S(async_create=self.create), create=True))
@@ -416,6 +416,116 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dry['endpoints_mm'], [[1600,5050],[1600,4950]])
         self.assertEqual(dry['payload'], {'method':'split_segment',
                                           'params':{'data':[3,1600,5050,1600,4950], 'need_retry':1}})
+
+    async def _prepare_divide_test(self):
+        await self.test_native_divide_dry_run_uses_fresh_map_and_does_not_contact_writer()
+        report = self.results[-1]
+        self.assertEqual(len(report['divide_test_stamp']), 64)
+        self.hass.data[api._LAN_RPC_KEY] = Lock()
+        self.snap['selected'] = S(entity_id='vacuum.fixture')
+        self.hass.states = S(get=lambda _: S(state='docked'))
+        self.coord = S(device=object())
+        self.enterContext(patch.object(api, 'load_bindings', return_value=object()))
+        original = api._fresh_native_review
+
+        async def review(*args):
+            values = await original(*args)
+            return (*values[:3], self.coord, *values[4:])
+
+        self.enterContext(patch.object(api, '_fresh_native_review', side_effect=review))
+        self.enterContext(patch.object(api, '_upstream', return_value=(None, ())))
+        self.enterContext(patch.object(api, 'select_v1_coordinator', return_value=self.coord))
+        self.enterContext(patch.object(api, 'connected_split_port', return_value=(None, None, lambda: True)))
+        self.probe = self.enterContext(patch.object(api, 'probe_lan_status', return_value=S(state='matched')))
+        self.send = self.enterContext(patch.object(api, 'send_lan_split'))
+        self.enterContext(patch.object(api, 'sleep', return_value=None))
+        return dict(revision=1, published_revision=7, build_id=api.BUILD_ID, confirmation=api.CONFIRM,
+                    divide_test_stamp=report['divide_test_stamp'])
+
+    async def test_live_divide_journals_first_and_verifies_map_without_terminal_reply(self):
+        from vm_adapter_test.native_split_exchange import SplitExchangeResult
+
+        msg = await self._prepare_divide_test()
+        before = deepcopy(self.published.old)
+        before_snap = self.snap.copy()
+
+        async def send(_session, _api, dry, guard):
+            self.assertTrue(guard())
+            self.assertEqual(dry['segment'], 3)
+            self.assertEqual(self.published.old['native_sync'], 'unconfirmed')
+            self.assertEqual(self.published.old[api.TEST_KEY]['state'], 'pending')
+            async def readback(*_):
+                self.snapshot.return_value = {**before_snap, 'content': self.content}
+            self.refresh.side_effect = readback
+            return SplitExchangeResult('unknown', 'timeout', True), 1, 12
+
+        self.send.side_effect = send
+        await self.command('native_divide_test', **msg)
+        self.assertFalse(self.errors)
+        receipt = self.results[-1]
+        self.assertEqual((receipt['status'], receipt['retry_ack_seen'], receipt['send_attempts']), ('unknown', True, 1))
+        self.assertEqual(receipt['readback'], {'state': 'verified', 'segments': [1, 2], 'cells_compared': 8})
+        self.assertEqual({k: v for k, v in self.published.old.items() if k != api.TEST_KEY}, before)
+        self.assertFalse(self.private.writes)
+        # A new lock (as on restart) does not reset the durable receipt.
+        self.hass.data[api._LAN_RPC_KEY] = Lock()
+        await self.command('native_divide_test', **msg)
+        self.assertIn('already recorded', self.errors[-1])
+        self.send.assert_awaited_once()
+
+    async def test_stale_or_unconfirmed_request_never_dispatches(self):
+        msg = await self._prepare_divide_test()
+        for patch_fields in ({'confirmation': ''}, {'build_id': 'old'}, {'divide_test_stamp': 'stale'}):
+            await self.command('native_divide_test', **{**msg, **patch_fields})
+        self.assertEqual(len(self.errors), 3)
+        self.probe.assert_not_awaited()
+        self.probe.return_value = S(state='not_docked')
+        await self.command('native_divide_test', **msg)
+        self.assertIn('did not confirm direct LAN status', self.errors[-1])
+        self.send.assert_not_awaited()
+        self.assertFalse(self.published.writes or self.private.writes)
+
+    async def test_terminal_ok_without_changed_map_remains_unconfirmed(self):
+        from vm_adapter_test.native_split_exchange import SplitExchangeResult
+
+        msg = await self._prepare_divide_test()
+        self.send.return_value = SplitExchangeResult('accepted', 'terminal_ok'), 1, 34
+        await self.command('native_divide_test', **msg)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.results[-1]['readback'], {'state': 'unchanged'})
+        self.assertEqual(self.published.old['native_sync'], 'unconfirmed')
+        self.send.assert_awaited_once()
+
+    async def test_wrong_boundary_with_two_native_ids_remains_unconfirmed(self):
+        from vm_adapter_test.native_split_exchange import SplitExchangeResult
+
+        msg = await self._prepare_divide_test()
+        wrong = content(4, 2, bytes([15, 23, 23, 23]*2))
+        wrong.map_data.rooms = self.content.map_data.rooms
+        before = self.snap.copy()
+
+        async def send(*_):
+            async def readback(*_):
+                self.snapshot.return_value = {**before, 'content': wrong}
+            self.refresh.side_effect = readback
+            return SplitExchangeResult('accepted', 'terminal_ok'), 1, 41
+
+        self.send.side_effect = send
+        await self.command('native_divide_test', **msg)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.results[-1]['readback'], {'state': 'unexpected'})
+        self.assertEqual(self.published.old['native_sync'], 'unconfirmed')
+
+    async def test_actual_non_dispatch_restores_prior_layout_without_charging_attempt(self):
+        from vm_adapter_test.native_split_exchange import SplitExchangeResult
+
+        msg = await self._prepare_divide_test()
+        before = deepcopy(self.published.old)
+        self.send.return_value = SplitExchangeResult('not_sent', 'binding_or_session_changed'), 0, None
+        await self.command('native_divide_test', **msg)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.results[-1]['send_attempts'], 0)
+        self.assertEqual(self.published.old, before)
 
     async def test_native_dry_run_is_unavailable_for_a_merge_preview(self):
         await self._publish_for_preflight(merge=True)
