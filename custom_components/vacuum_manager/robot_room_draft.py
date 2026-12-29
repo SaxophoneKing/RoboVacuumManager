@@ -1,4 +1,4 @@
-"""Geometry-only workspace. These regions are never published or sent to a robot."""
+"""Exact-coverage geometry and local Area assignments for the native-seeded draft."""
 from math import dist, hypot
 
 from shapely import intersection
@@ -37,6 +37,18 @@ def verified(fp, raw):
 
 def prepare_save(fp, raw):
     return [serialize_region(Region(key, None, shape)) for key, shape in verified(fp, raw).items()]
+
+
+
+def prepare_assigned(fp, raw, new_rooms, areas, floors, *, publishing=False):
+    """Validate the partition independently of the Areas that name its rooms."""
+    geometry = [{**r, 'area_id': None} if isinstance(r, dict) else r for r in raw] if isinstance(raw, list) else raw
+    shapes = verified(fp, geometry)
+    clean, used = validate_layout(list(fp.size), raw, new_rooms, areas, floors)
+    if publishing and any(r['area_id'] is None for r in clean):
+        raise ValueError('Assign a Home Assistant Area to every room before publishing.')
+    regions = [serialize_region(Region(r['id'], r['area_id'], shapes[r['id']])) for r in clean]
+    return regions, used
 
 
 def seed(snapshot):

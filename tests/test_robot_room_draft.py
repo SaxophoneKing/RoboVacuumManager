@@ -196,3 +196,140 @@ class RobotDraftApiTests(unittest.IsolatedAsyncioTestCase):
         await self.command('save', regions=self.results[-1]['regions'])
         self.assertIn('changed', self.errors[-1])
         self.assertEqual(self.private.writes, [])
+
+
+class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.content = content(4, 2, bytes([15, 15, 23, 23]*2))
+        self.content.map_data.rooms = {1: S(name='Robot label'), 2: S(name='Other robot label')}
+        self.fp = adapter.read_footprint(self.content)
+        self.snap = {'footprint': self.fp, 'content': self.content,
+                     'context': {'signature': 'frame', 'legacy_signature': 'calibration'}}
+        self.floor = S(floor_id='ground', name='Ground')
+        self.area = S(id='kitchen', name='Kitchen', floor_id='ground', aliases={'galley'})
+        self.areas, self.floors = {self.area.id: self.area}, {self.floor.floor_id: self.floor}
+        self.published = Store({'revision': 6, 'regions': [{'area_id': 'do-not-inherit'}]})
+        self.private = Store(None)
+        self.results, self.errors, self.creations = [], [], []
+        self.connection = S(send_error=lambda *x: self.errors.append(x[-1]), send_result=lambda _, v: self.results.append(v))
+        self.hass = S(data={api._KEY: (self.published, Lock()), api._DRAFT_KEY: (self.private, Lock())},
+                      async_add_executor_job=self.job)
+        self.enterContext(patch.object(api, '_context', return_value=({'map_entity': 'image.fixture'}, None, None)))
+        self.enterContext(patch.object(api, '_snapshot', return_value=self.snap))
+        self.source = self.enterContext(patch.object(api, '_source'))
+        self.enterContext(patch.object(api, '_choices', side_effect=lambda *_: (dict(self.areas), dict(self.floors))))
+        self.enterContext(patch.object(api.ar, 'async_get', return_value=S(async_create=self.create), create=True))
+        self.enterContext(patch.object(api, 'sync_after_publish', side_effect=AssertionError('Called a robot writer')))
+
+    async def job(self, func, *args):
+        return func(*args)
+
+    def create(self, **fields):
+        self.creations.append(fields)
+        area = S(id='nursery', aliases=set(), **fields)
+        self.areas[area.id] = area
+        return area
+
+    async def command(self, action, **extra):
+        await api.robot_room_draft(self.hass, self.connection, {
+            'id': 1, 'action': action, 'signature': 'frame', 'footprint': self.fp.identity,
+            'revision': 0, 'published_revision': 6, **extra})
+
+    async def _assigned(self, *, with_plan=True):
+        await self.command('start')
+        regions = self.results[-1]['regions']
+        self.assertTrue(all(r['area_id'] is None for r in regions))
+        regions = [{**regions[0],'area_id':'kitchen'}, {**regions[1],'area_id':'new-room' if with_plan else 'kitchen'}]
+        plans = [{'id':'new-room','name':'Nursery','floor_id':'ground'}] if with_plan else []
+        return regions, plans
+
+    async def test_save_is_local_draft_only_and_publish_creates_planned_area_once(self):
+        await self.command('get')
+        self.assertEqual(self.results[-1]['regions'], [])
+        self.assertEqual(self.results[-1]['published_revision'], 6)
+        await self.command('areas')
+        self.assertEqual(self.results[-1]['areas'], [{'id':'kitchen','name':'Kitchen','floor_id':'ground'}])
+        regions, plans = await self._assigned()
+        await self.command('save', regions=regions, new_rooms=plans)
+        saved = deepcopy(self.private.old)
+        self.assertEqual(self.published.old['revision'], 6)
+        self.assertFalse(self.creations)
+        await self.command('get')
+        self.assertEqual(self.results[-1]['new_rooms'], plans)
+        self.assertEqual(self.results[-1]['regions'][1]['area_id'], 'new-room')
+        # A publish call cannot substitute unsaved or incomplete geometry.
+        await self.command('publish', revision=1, regions=regions[:1])
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.published.old['revision'], 7)
+        self.assertEqual(self.private.old, saved)
+        self.assertEqual(self.published.old['space_calibration'], 'calibration')
+        self.assertEqual(self.creations, [{'name':'Nursery','floor_id':'ground'}])
+        self.assertEqual([r['area_id'] for r in self.published.old['regions']], ['kitchen','nursery'])
+        self.assertEqual(self.area.aliases, {'galley'})
+        self.assertEqual(self.published.old['native_sync'], 'not_requested')
+        await self.command('get')
+        self.assertTrue(self.results[-1]['published'])
+        self.assertEqual(self.results[-1]['regions'][1]['area_id'], 'nursery')
+        self.assertEqual(self.results[-1]['new_rooms'], [])
+        await self.command('publish', revision=1, published_revision=7)
+        self.assertIn('already', self.errors[-1])
+        self.assertEqual(len(self.creations), 1)
+        await self.command('start', revision=1)
+        self.assertTrue(all(r['area_id'] is None for r in self.results[-1]['regions']))
+
+    async def test_unassigned_and_removed_area_block_publish(self):
+        regions, plans = await self._assigned()
+        await self.command('save', regions=[{**regions[0], 'area_id': None}, regions[1]], new_rooms=plans)
+        await self.command('publish', revision=1)
+        self.assertIn('every room', self.errors[-1])
+        await self.command('save', revision=1, regions=regions, new_rooms=plans)
+        del self.areas['kitchen']
+        await self.command('publish', revision=2)
+        self.assertIn('no longer exists', self.errors[-1])
+        self.assertFalse(self.creations)
+        self.assertFalse(self.published.writes)
+
+    async def test_stale_saved_revision_published_revision_and_footprint_block_writes(self):
+        regions, plans = await self._assigned()
+        await self.command('publish')
+        self.assertIn('Save the draft', self.errors[-1])
+        await self.command('save', regions=regions, new_rooms=plans)
+        await self.command('publish')
+        self.assertIn('newer robot-map draft', self.errors[-1])
+        await self.command('publish', revision=1, published_revision=5)
+        self.assertIn('newer layout', self.errors[-1])
+        self.snap['footprint'] = replace(self.fp, identity='changed')
+        await self.command('publish', revision=1, footprint='changed')
+        self.assertIn('Save the draft', self.errors[-1])
+        self.assertFalse(self.creations)
+        self.assertFalse(self.published.writes)
+
+    async def test_publish_rechecks_exact_coverage_even_if_draft_store_contains_bad_shapes(self):
+        regions, plans = await self._assigned()
+        await self.command('save', regions=regions, new_rooms=plans)
+        original = deepcopy(self.private.old)
+        for invalid in (regions[:1], [regions[0], {**regions[0], 'id':'overlap'}]):
+            self.private.old = {**original, 'regions': invalid}
+            await self.command('publish', revision=1)
+            self.assertIn('exactly once', self.errors[-1])
+        self.private.old = original
+        self.source.side_effect = ValueError('Map changed during request')
+        await self.command('publish', revision=1)
+        self.assertIn('changed', self.errors[-1])
+        self.assertFalse(self.creations)
+        self.assertFalse(self.published.writes)
+
+    async def test_same_area_can_name_multiple_nonoverlapping_rooms(self):
+        regions, plans = await self._assigned(with_plan=False)
+        await self.command('save', regions=regions, new_rooms=plans)
+        await self.command('publish', revision=1)
+        self.assertEqual(self.errors, [])
+        self.assertEqual([r['area_id'] for r in self.published.old['regions']], ['kitchen','kitchen'])
+        self.assertFalse(self.creations)
+
+    def test_setup_registers_only_native_seeded_room_workflow(self):
+        registered = []
+        with patch.object(api, 'Store', lambda *args: Store(None)), patch.object(
+                api.websocket_api, 'async_register_command', lambda _, handler: registered.append(handler), create=True):
+            api.setup_room_api(self.hass)
+        self.assertEqual(registered, [api.robot_room_draft])
