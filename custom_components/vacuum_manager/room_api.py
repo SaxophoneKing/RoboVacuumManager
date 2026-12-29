@@ -1,6 +1,7 @@
 """Administrator room editor, with local publish before any optional native sync."""
 from asyncio import Lock
 from base64 import b64encode
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -19,17 +20,24 @@ from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
 from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
+from .robot_room_draft import (
+    prepare_save as prepare_robot_draft, preview as preview_robot_draft,
+    seed as seed_robot_draft, verified as verify_robot_draft,
+)
 from .room_layout import shape_rings
 from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit, surface_edit
 from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
+_DRAFT_KEY = f"{DOMAIN}.robot_room_draft"
 _LOGGER = logging.getLogger(__name__)
 
 
 def setup_room_api(hass):
     hass.data[_KEY] = (Store(hass, 1, _KEY), Lock())
+    hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
     websocket_api.async_register_command(hass, get_room_layout)
+    websocket_api.async_register_command(hass, robot_room_draft)
     websocket_api.async_register_command(hass, save_room_layout)
     websocket_api.async_register_command(hass, edit_room_layout)
     websocket_api.async_register_command(hass, get_native_links)
@@ -376,3 +384,76 @@ async def save_room_layout(hass, connection, msg):
             _send_error(connection, msg, err)
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): f'{DOMAIN}/room_layout/robot_draft',
+    vol.Required('action'): str,
+    vol.Optional('signature'): str,
+    vol.Optional('footprint'): str,
+    vol.Optional('revision'): int,
+    vol.Optional('regions'): list,
+    vol.Optional('first'): str,
+    vol.Optional('other'): str,
+    vol.Optional('points'): list,
+    vol.Optional('new_id'): str,
+    vol.Optional('surface_id'): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def robot_room_draft(hass, connection, msg):
+    """Use only the dedicated draft store; no Areas, publication or robot writes."""
+    store, lock = hass.data[_DRAFT_KEY]
+    try:
+        async with lock:
+            saved = await store.async_load() or {}
+            context, selected, image_uid = _context(hass, connection)
+            snap = await _snapshot(hass, context, selected, image_uid)
+            fp = snap['footprint']
+            signature = snap['context']['signature']
+            revision = saved.get('revision', 0)
+            action = msg['action']
+            if action == 'get':
+                stale = bool(saved and (saved.get('signature') != signature or saved.get('footprint') != fp.identity))
+                regions = []
+                if saved and not stale:
+                    regions = saved['regions']
+                    await hass.async_add_executor_job(verify_robot_draft, fp, regions)
+                result = {'build_id': BUILD_ID, 'map_entity': context['map_entity'], 'signature': signature,
+                          'revision': revision, 'stale': stale, 'regions': regions,
+                          'source': {'size': list(fp.size), 'identity': fp.identity, 'unresolved': fp.unresolved,
+                                     'surface_id': fp.surface_id, 'outline': shape_rings(fp.shape),
+                                     'image': b64encode(fp.png).decode('ascii')}}
+            else:
+                if msg.get('signature') != signature or msg.get('footprint') != fp.identity:
+                    raise ValueError('The robot map or traversable floor changed. Reload the map before continuing.')
+                if msg.get('revision') != revision:
+                    raise ValueError('Another editor saved a newer robot-map draft. Reload before continuing.')
+                if action == 'start':
+                    result = {'regions': await hass.async_add_executor_job(seed_robot_draft, snap)}
+                elif action in ('divide', 'merge'):
+                    def propose():
+                        native = _native(snap) if action == 'divide' and not fp.unresolved else None
+                        # Map/footprint can stay the same when the carpet scan changes.
+                        # Refresh before comparing alternatives against a different scan.
+                        if msg.get('surface_id') != fp.surface_id and action == 'divide':
+                            current = replace(fp, surface=None)
+                        else:
+                            current = fp
+                        return preview_robot_draft(current, msg.get('regions'), action, msg.get('first'),
+                                                   msg.get('other'), msg.get('points'), msg.get('new_id'), native=native)
+
+                    result = await hass.async_add_executor_job(propose)
+                elif action == 'save':
+                    regions = await hass.async_add_executor_job(prepare_robot_draft, fp, msg.get('regions'))
+                    result = {'signature': signature, 'footprint': fp.identity, 'revision': revision + 1,
+                              'regions': regions}
+                else:
+                    raise ValueError('Unknown robot-map draft operation.')
+            _source(hass, snap)
+            if action == 'save':
+                await store.async_save(result)
+    except Exception as err:
+        _send_error(connection, msg, err)
+        return
+    connection.send_result(msg['id'], result)
