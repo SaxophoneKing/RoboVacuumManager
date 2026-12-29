@@ -7,6 +7,7 @@ from shapely.errors import GEOSException
 from .native_divide_test import TEST_KEY
 from .room_coverage import _polygons
 from .room_operations import request_regions
+from .room_recovery import recovery_preview
 from .space_plan import GRID, native_shapes
 
 
@@ -94,4 +95,5 @@ def describe_native_map(snapshot, saved, published, room_names, table_ids, areas
 
     return {'active_flag': snapshot['flag'], 'map_index': index, 'map_sequence': sequence,
             'frame': list(fp.frame), 'size': list(fp.size), 'scan_cells': fp.scan, 'unknown_cells': fp.unknown,
-            'comparison': checks, 'overlap_status': overlaps, 'segments': rows, 'divide_receipt': _receipt(published)}
+            'comparison': checks, 'overlap_status': overlaps, 'segments': rows, 'divide_receipt': _receipt(published),
+            'recovery': recovery_preview(fp, saved, published, checks, areas, native, targets)}

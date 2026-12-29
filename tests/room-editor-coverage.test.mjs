@@ -6,6 +6,7 @@ import {test} from 'node:test';
 class FakeElement {
   constructor(tag){this.tag=tag;this.children=[];this.attributes={};this.dataset={};this.style={};}
   setAttribute(key,value){this.attributes[key]=String(value);}
+  removeAttribute(key){delete this.attributes[key];}
   append(...args){this.children.push(...args);}
   replaceChildren(...args){this.children=args;if(this.tag==='select')this.value=args[0]?.value||'';}
   get options(){return this.children;}
@@ -602,4 +603,64 @@ test('sync preflight errors appear by its button and the read-only release canno
   assert.equal(e.q('native-divide-test').hidden,true);
   assert.equal(e.q('native-divide-test').disabled,true);
   await e._testNativeDivide();
+});
+
+function recoveryFixture(build){
+  const mask=(px2,polygons=[])=>({px2,polygons});
+  const room=(name,assignment='area')=>({name,assignment,polygons:outline,label:{x:2,y:4}});
+  const ref={state:'ready',footprint:'differs',gaps:mask(4,clipped),overlaps:mask(2,clipped),outside:mask(1,clipped)};
+  return {...diagnosticFixture(build),size:[12,10],recovery:{image:'QQ==',unresolved_cells:0,
+    references:{published:{...ref,revision:9,rooms:[room('Kitchen'),room('Dining')]},
+      draft:{...ref,revision:2,rooms:[room('Hall','pending'),room(null,'unassigned'),room('deleted_id','missing')]}},
+    native_intersections:{state:'ready',choices:[{...mask(16,clipped),segment:6,area_name:'Kitchen'}]}}};
+}
+
+test('recovery preview switches saved references and highlights exact native intersections without editing',async()=>{
+  const {e,calls}=draftEditor();
+  e._bindRobot();
+  const working=e.regions, source=e._source, data=e._data;
+  e.dirty=true;
+  e._hass.callWS=async msg=>{calls.push(msg);return recoveryFixture(e.testBuild);};
+  await e.q('native-diag-read').onclick();
+  assert.equal(e.q('recovery-preview').hidden,false);
+  assert.match(e.q('recovery-references').children[0].textContent,/Published layout 9: frame verified; footprint differs/);
+  assert.match(e.q('recovery-coverage').textContent,/4 px² uncovered \(yellow\); 2 px² covered by multiple saved outlines \(red\).*1 px² \(gray dashes\)/);
+  assert.equal(e.q('recovery-map').attributes.viewBox,'0 0 12 10');
+  assert.equal(e.q('map').image,undefined);
+  assert.deepEqual(e.q('recovery-areas').children.map(li=>li.textContent),['Kitchen','Dining']);
+  const selector=e.q('recovery-native');selector.value='0';selector.onchange();
+  assert.match(e.q('recovery-native-detail').textContent,/segment 6 ∩ published Kitchen.*not verified native ownership/);
+  assert.ok(e.q('recovery-layers').children.some(child=>child.attributes.fill==='#bd55f5'));
+  const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
+  assert.equal(selector.hidden,true);
+  assert.equal(e.q('recovery-layers').children.some(child=>child.attributes.fill==='#bd55f5'),false);
+  assert.deepEqual(e.q('recovery-areas').children.map(li=>li.textContent),['Hall (pending new Area)','Unassigned','deleted_id (Area no longer found)']);
+  assert.equal(e.regions,working);assert.equal(e._source,source);assert.equal(e._data,data);assert.equal(e.dirty,true);
+  assert.equal(calls.length,1);
+});
+
+test('a new read clears the prior recovery overlay and leaves unverified references off the map',async()=>{
+  const {e}=draftEditor();
+  const report=recoveryFixture(e.testBuild);
+  e._hass.callWS=async()=>report;
+  await e._readNativeDiagnostics();
+  assert.equal(e.q('recovery-preview').hidden,false);
+  assert.ok(e.q('recovery-map').image.attributes.href);
+  report.recovery={references:{published:{state:'frame_not_verified',revision:9},draft:{state:'not_saved'}}};
+  await e._readNativeDiagnostics();
+  assert.equal(e.q('recovery-preview').hidden,true);
+  assert.equal(e.q('recovery-layers').children.length,0);
+  assert.equal(e.q('recovery-map').image.attributes.href,undefined);
+  assert.match(e.q('recovery-references').children[0].textContent,/binding not verified; no overlay/);
+  assert.equal(e.q('native-diag-report').hidden,false);
+});
+
+test('recovery refuses a mismatched diagnostic image independently of the receipt and segment report',async()=>{
+  const {e}=draftEditor();
+  e._hass.callWS=async()=>({...recoveryFixture(e.testBuild),size:[13,10]});
+  await e._readNativeDiagnostics();
+  assert.equal(e.q('recovery-preview').hidden,true);
+  assert.match(e.q('recovery-status').textContent,/image does not match the diagnostic map dimensions/);
+  assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+  assert.equal(e.q('native-diag-report').hidden,false);
 });
