@@ -6,6 +6,7 @@ from itertools import combinations
 from shapely import difference, intersection, union_all
 from shapely.errors import ShapelyError
 from shapely.geometry import LineString
+from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
 from .native_boundary_plan import (
@@ -192,21 +193,30 @@ def first_edit_review(target, native, fp, names):
                 trace['joined'] = joined
                 traced(trace)
                 result, _ = assess_stroke(core, core_parts, stroke, fp.frame, budget, trace=trace)
+                grid = trace.get('grid_comparison')
+                if result is not None or grid and grid['status'] == 'equivalent':
+                    # A grid-equivalent result may not be described as such if
+                    # rounding moved the stroke into another native segment.
+                    rounded = result[2] if result else LineString([(p['x'],p['y']) for p in trace['endpoints']])
+                    try:
+                        if outside is None:
+                            outside = difference(fp.shape, shape, grid_size=GRID)
+                        if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
+                            trace['reason'] = 'joined_crosses_outside_segment' if joined else 'stroke_crosses_outside_segment'
+                            if grid:
+                                grid['status'] = 'outside_scope'
+                            rejected(trace['reason'])
+                            continue
+                    except ShapelyError:
+                        trace.update(reason='geometry_check_failed', error_step='scope_boundary')
+                        if grid:
+                            grid.update(status='unavailable', reason='scope_boundary')
+                        rejected(trace['reason'])
+                        continue
                 if result is None:
                     rejected(trace['reason'], trace['cell'])
                     continue
                 pieces, groups, rounded = result
-                try:
-                    if outside is None:
-                        outside = difference(fp.shape, shape, grid_size=GRID)
-                    if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
-                        trace['reason'] = 'joined_crosses_outside_segment' if joined else 'stroke_crosses_outside_segment'
-                        rejected(trace['reason'])
-                        continue
-                except ShapelyError:
-                    trace.update(reason='geometry_check_failed', error_step='scope_boundary')
-                    rejected(trace['reason'])
-                    continue
                 projected = project_split(shape, pieces, groups, rounded, detached, core.area, trace, rejected)
                 if projected and (best is None or projected[0].rank > best[0].rank):
                     best = projected
@@ -285,9 +295,15 @@ def first_edit_review(target, native, fp, names):
             record(seg, 'no_adjacent_unmatched')
 
     def display_trace(trace):
-        return {**{key: value for key, value in trace.items() if key != 'published_groups'},
-                **({'published_space_groups': [[names[k] for k in side] for side in trace['published_groups']]}
-                   if 'published_groups' in trace else {})}
+        output = {key: value for key, value in trace.items() if key != 'published_groups'}
+        if 'published_groups' in trace:
+            output['published_space_groups'] = [[names[k] for k in side] for side in trace['published_groups']]
+        if (owner_diff := trace.get('ownership_difference')) and 'patches' in owner_diff:
+            output['ownership_difference'] = {**owner_diff, 'patches': [
+                {**{key:value for key,value in patch.items() if key not in ('published_keys','proposed_keys')},
+                 'published': [names[k] for k in patch['published_keys']],
+                 'proposed': [names[k] for k in patch['proposed_keys']]} for patch in owner_diff['patches']]}
+        return output
 
     def row(seg, shape, parts):
         reasons = [{'reason': r, 'count': n, 'cell': cells[seg].get(r)} for r, n in checks[seg].most_common()]

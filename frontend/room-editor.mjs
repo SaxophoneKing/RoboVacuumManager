@@ -628,6 +628,26 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _canShowNativeLine(){
     return this._canInspectNativeGeometry()&&Boolean(this._nativeReport.first_edit?.candidate?.lines?.length);
   }
+  _trialDifferences(trial){
+    const output=[];
+    const grid=trial.grid_comparison;
+    if(grid){
+      if(grid.status==='outside_scope')output.push('Grid equivalence is blocked: the stroke crosses the selected segment boundary.');
+      else if(grid.status==='equivalent')output.push('Grid-equivalent on the checked component: 0 changed floor-cell owners, 0 ambiguous centres, 0 affected partial cells. Exact boundary check still blocked.');
+      else if(grid.status==='unavailable')output.push('Floor-grid comparison unavailable. The exact boundary check remains blocked.');
+      else output.push(`Floor-grid comparison: ${grid.changed==null?'changed count unavailable':`${grid.changed} changed floor-cell owner(s)`}, `+
+        `${grid.ambiguous} ambiguous centre(s), ${grid.partial==null?'partial-cell count unavailable':`${grid.partial} affected partial cell(s)`}.`);
+    }
+    const ownership=trial.ownership_difference;
+    if(ownership){
+      if(ownership.status!=='measured')output.push('Published ownership disagreement could not be drawn unambiguously.');
+      else for(const patch of ownership.patches){
+        output.push(`${patch.published.join(' + ')} → ${patch.proposed.join(' + ')}: ${Number(patch.area_px2.toPrecision(5))} map px² on the wrong side`+
+          (patch.omitted?' (outline omitted for complexity).':'.'));
+      }
+    }
+    return output.join(' ');
+  }
   _trialSummary(trial){
     const pos=({x,y})=>`(${Number(x.toFixed(2))}, ${Number(y.toFixed(2))})`;
     const [a,b]=trial.endpoints;
@@ -647,11 +667,35 @@ class VacuumManagerRoomEditor extends HTMLElement {
       `${spans}, ${pieces}${prior}.${grouped} `+
       (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
       (step?` Step: ${step}.`:'')+
-      (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'');
+      (trial.cell?` (grid row ${trial.cell.row}, column ${trial.cell.column})`:'')+
+      (trial.grid_comparison||trial.ownership_difference?` ${this._trialDifferences(trial)}`:'');
+  }
+  _drawNativeDifferences(trial,sketch){
+    const legend=[];
+    const grid=trial.grid_comparison;
+    if(grid?.marks?.length){
+      for(const mark of grid.marks){
+        const color=mark.kind==='changed'?'#e11d48':'#f97316';
+        const cell=svg('rect');
+        for(const [key,value] of Object.entries({x:mark.x,y:mark.y,width:grid.cell_size,height:grid.cell_size,
+          fill:color,'fill-opacity':.5,stroke:color,'stroke-width':1.5,'vector-effect':'non-scaling-stroke'}))cell.setAttribute(key,value);
+        sketch.append(cell);
+      }
+      legend.push('Red marks changed owners; orange marks ambiguous or partial cells.');
+      const counted=(grid.changed||0)+(grid.ambiguous||0)+(grid.partial||0);
+      if(grid.marks.length<counted)legend.push(`Showing ${grid.marks.length} sampled marks.`);
+    }
+    const polygons=(trial.ownership_difference?.patches||[]).flatMap(patch=>patch.polygons);
+    if(polygons.length){
+      sketch.append(this._path(polygons,'#d946ef',.56,false));
+      legend.push('Magenta marks published floor on the wrong proposed side.');
+    }
+    return legend.join(' ');
   }
   _drawNativeTrial(trial,sketch){
     sketch.append(this._surfaceLine(trial.endpoints,'#202020',6,false),this._surfaceLine(trial.endpoints,'#fff',3,true));
     for(const span of trial.crossings)sketch.append(this._surfaceLine(span,'#ffcc40',4,false));
+    const differenceLegend=this._drawNativeDifferences(trial,sketch);
     const radius=Math.min(...this._size)*.012;
     for(const [i,p] of trial.endpoints.entries()){
       const dot=svg('circle');dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);dot.setAttribute('r',radius);
@@ -664,7 +708,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const legend=trial.span_count==null?'Endpoints only; crossed floor could not be measured.':
       trial.span_count>trial.crossings.length?`Gold shows ${trial.crossings.length} of ${trial.span_count} crossed floor spans.`:
       trial.crossings.length?'Gold marks the crossed floor.':'The stroke crossed no interior floor.';
-    notice.textContent=`${this._trialSummary(trial)} ${legend} Read-only preview.`;
+    notice.textContent=[this._trialSummary(trial),legend,differenceLegend,'Read-only preview.'].filter(Boolean).join(' ');
   }
   _showNativeAttempt(attempt,button){
     if(!this._canInspectNativeGeometry())return;
