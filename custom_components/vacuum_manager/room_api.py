@@ -1,4 +1,4 @@
-"""Administrator room editor, with local publish before any optional native sync."""
+"""Administrator room editor backed by the cached Roborock map and local storage."""
 from asyncio import Lock
 from base64 import b64encode
 from dataclasses import replace
@@ -21,6 +21,7 @@ from .native_division_review import review_divisions
 from .native_room_sync import WRITER_KEY, preview_native, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map
 from .robot_room_draft import (
+    prepare_assigned as prepare_robot_assignments,
     prepare_save as prepare_robot_draft, preview as preview_robot_draft,
     seed as seed_robot_draft, verified as verify_robot_draft,
 )
@@ -36,11 +37,8 @@ _LOGGER = logging.getLogger(__name__)
 def setup_room_api(hass):
     hass.data[_KEY] = (Store(hass, 1, _KEY), Lock())
     hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
-    websocket_api.async_register_command(hass, get_room_layout)
+    # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
-    websocket_api.async_register_command(hass, save_room_layout)
-    websocket_api.async_register_command(hass, edit_room_layout)
-    websocket_api.async_register_command(hass, get_native_links)
 
 
 def _context(hass, connection):
@@ -89,11 +87,13 @@ def _choices(hass):
     return areas, floors
 
 
-def _result(hass, context, layout):
-    areas, floors = _choices(hass)
-    return {**context, "build_id": BUILD_ID, "layout": layout,
-            "areas": [{"id": a.id, "name": a.name, "floor_id": a.floor_id} for a in areas.values()],
+def _area_catalog(areas, floors):
+    return {"areas": [{"id": a.id, "name": a.name, "floor_id": a.floor_id} for a in areas.values()],
             "floors": [{"id": f.floor_id, "name": f.name} for f in floors.values()]}
+
+
+def _result(hass, context, layout):
+    return {**context, "build_id": BUILD_ID, "layout": layout, **_area_catalog(*_choices(hass))}
 
 
 def _upstream(hass, selected):
@@ -241,7 +241,8 @@ async def get_native_links(hass, connection, msg):
     try:
         async with lock:
             layout = await store.async_load() or {}
-            context, selected, image_uid = _context(hass, connection)
+            binding = _context(hass, connection)
+            context, selected, image_uid = binding
             snap = await _snapshot(hass, context, selected, image_uid)
             fp = snap["footprint"]
             if not layout.get("regions"):
@@ -386,13 +387,69 @@ async def save_room_layout(hass, connection, msg):
     connection.send_result(msg["id"], result)
 
 
+def _from_draft(layout, saved):
+    return bool(saved and layout.get('robot_draft_revision') == saved.get('revision') and
+                layout.get('signature') == saved.get('signature') and layout.get('footprint') == saved.get('footprint'))
+
+
+def _draft_geometry(regions):
+    return [{**r, 'area_id': None} for r in regions]
+
+
+async def _publish_robot_draft(hass, connection, msg, saved, snap, binding):
+    """Publish only the saved, reviewed revision; never call a robot writer."""
+    fp, ctx = snap['footprint'], snap['context']
+    if not saved or saved.get('signature') != ctx['signature'] or saved.get('footprint') != fp.identity:
+        raise ValueError('Save the draft against the current map before publishing.')
+    store, lock = hass.data[_KEY]
+    async with lock:
+        old = await store.async_load() or {}
+        if old.get('revision', 0) != msg.get('published_revision'):
+            raise ValueError('Someone published a newer layout. Reload before publishing.')
+        if _from_draft(old, saved):
+            raise ValueError('This draft is already the published layout.')
+        areas, floors = _choices(hass)
+        regions, plans = await hass.async_add_executor_job(
+            _check_robot_publish, fp, saved, areas, floors)
+        if _context(hass, connection) != binding:
+            raise ValueError('The room editor’s map binding changed. Reload before publishing.')
+        _source(hass, snap)
+        if _choices(hass) != (areas, floors):
+            raise ValueError('Areas or floors changed during review. Reload before publishing.')
+        created = {}
+        try:
+            if plans:
+                registry = ar.async_get(hass)
+                for ref, fields in plans.items():
+                    created[ref] = registry.async_create(**fields).id
+            for room in regions:
+                room['area_id'] = created.get(room['area_id'], room['area_id'])
+            layout = {'schema': 3, 'signature': ctx['signature'], 'size': list(fp.size),
+                      'footprint': fp.identity, 'regions': regions, 'revision': old.get('revision', 0) + 1,
+                      'space_calibration': ctx['legacy_signature'], 'robot_draft_revision': saved['revision'],
+                      'native_sync': 'unconfirmed' if old.get('native_sync') == 'unconfirmed' else 'not_requested'}
+            await store.async_save(layout)
+        except Exception:
+            if created:
+                raise ValueError('Publish was not confirmed. Some new Areas may have been created. Reload and select any existing Areas before retrying.') from None
+            raise
+    return {'regions': regions, 'new_rooms': [], 'published_revision': layout['revision'],
+            'published': True, 'native_sync': layout['native_sync'], **_area_catalog(*_choices(hass))}
+
+
+def _check_robot_publish(fp, saved, areas, floors):
+    return prepare_robot_assignments(fp, saved['regions'], saved.get('new_rooms', []), areas, floors, publishing=True)
+
+
 @websocket_api.websocket_command({
     vol.Required('type'): f'{DOMAIN}/room_layout/robot_draft',
     vol.Required('action'): str,
     vol.Optional('signature'): str,
     vol.Optional('footprint'): str,
     vol.Optional('revision'): int,
+    vol.Optional('published_revision'): int,
     vol.Optional('regions'): list,
+    vol.Optional('new_rooms'): list,
     vol.Optional('first'): str,
     vol.Optional('other'): str,
     vol.Optional('points'): list,
@@ -402,12 +459,13 @@ async def save_room_layout(hass, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def robot_room_draft(hass, connection, msg):
-    """Use only the dedicated draft store; no Areas, publication or robot writes."""
+    """Edit a private draft, then explicitly publish a checked revision in HA only."""
     store, lock = hass.data[_DRAFT_KEY]
     try:
         async with lock:
             saved = await store.async_load() or {}
-            context, selected, image_uid = _context(hass, connection)
+            binding = _context(hass, connection)
+            context, selected, image_uid = binding
             snap = await _snapshot(hass, context, selected, image_uid)
             fp = snap['footprint']
             signature = snap['context']['signature']
@@ -415,12 +473,17 @@ async def robot_room_draft(hass, connection, msg):
             action = msg['action']
             if action == 'get':
                 stale = bool(saved and (saved.get('signature') != signature or saved.get('footprint') != fp.identity))
-                regions = []
+                published_store, _ = hass.data[_KEY]
+                published_layout = await published_store.async_load() or {}
+                published = not stale and _from_draft(published_layout, saved)
+                regions, new_rooms = [], []
                 if saved and not stale:
-                    regions = saved['regions']
-                    await hass.async_add_executor_job(verify_robot_draft, fp, regions)
+                    regions = (published_layout if published else saved)['regions']
+                    new_rooms = [] if published else saved.get('new_rooms', [])
+                    await hass.async_add_executor_job(verify_robot_draft, fp, _draft_geometry(regions))
                 result = {'build_id': BUILD_ID, 'map_entity': context['map_entity'], 'signature': signature,
-                          'revision': revision, 'stale': stale, 'regions': regions,
+                          'revision': revision, 'stale': stale, 'regions': regions, 'new_rooms': new_rooms,
+                          'published_revision': published_layout.get('revision', 0), 'published': published,
                           'source': {'size': list(fp.size), 'identity': fp.identity, 'unresolved': fp.unresolved,
                                      'surface_id': fp.surface_id, 'outline': shape_rings(fp.shape),
                                      'image': b64encode(fp.png).decode('ascii')}}
@@ -431,6 +494,8 @@ async def robot_room_draft(hass, connection, msg):
                     raise ValueError('Another editor saved a newer robot-map draft. Reload before continuing.')
                 if action == 'start':
                     result = {'regions': await hass.async_add_executor_job(seed_robot_draft, snap)}
+                elif action == 'areas':
+                    result = _area_catalog(*_choices(hass))
                 elif action in ('divide', 'merge'):
                     def propose():
                         native = _native(snap) if action == 'divide' and not fp.unresolved else None
@@ -445,12 +510,23 @@ async def robot_room_draft(hass, connection, msg):
 
                     result = await hass.async_add_executor_job(propose)
                 elif action == 'save':
-                    regions = await hass.async_add_executor_job(prepare_robot_draft, fp, msg.get('regions'))
+                    raw, new_rooms = msg.get('regions'), msg.get('new_rooms', [])
+                    if new_rooms or isinstance(raw, list) and any(isinstance(r, dict) and r.get('area_id') is not None for r in raw):
+                        regions, plans = await hass.async_add_executor_job(
+                            prepare_robot_assignments, fp, raw, new_rooms, *_choices(hass))
+                        new_rooms = [{'id': key, **fields} for key, fields in plans.items()]
+                    else:
+                        regions = await hass.async_add_executor_job(prepare_robot_draft, fp, raw)
+                    if _context(hass, connection) != binding:
+                        raise ValueError('The room editor’s map binding changed. Reload before saving.')
                     result = {'signature': signature, 'footprint': fp.identity, 'revision': revision + 1,
-                              'regions': regions}
+                              'regions': regions, 'new_rooms': new_rooms, 'published': False}
+                elif action == 'publish':
+                    result = await _publish_robot_draft(hass, connection, msg, saved, snap, binding)
                 else:
                     raise ValueError('Unknown robot-map draft operation.')
-            _source(hass, snap)
+            if action != 'publish':
+                _source(hass, snap)
             if action == 'save':
                 await store.async_save(result)
     except Exception as err:
