@@ -9,6 +9,7 @@ from shapely.geometry import LineString, MultiLineString
 from shapely.ops import linemerge, split
 
 from .native_boundary_plan import MAX_GRID_PER_CUT, MAX_TRIALS, _axis, _lines, _preview_lines, _same
+from .native_cut_diagnostics import compare_rounding, ownership_difference
 from .space_plan import GRID, to_robot
 
 
@@ -210,16 +211,21 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
         if sides is None:
             return reject('ambiguous_floor_side')
         desired, published_counts = sides
-        operation = 'published_ownership'
-        groups = _published_groups(desired, owners)
-        if groups is None:
-            return reject('crosses_area')
         operation = 'published_coverage'
         left, right = (set_precision(piece, GRID) for piece in desired)
         if not left.relate_pattern(right, 'F********') or not _same_floor(core, _union(desired)):
             return reject('incomplete_target')
-        if any(not _same_floor(piece, _union([owners[k] for k in group]))
-               for piece, group in zip(desired, groups, strict=True)):
+        operation = 'published_ownership'
+        groups = None
+        try:
+            groups = _published_groups(desired, owners)
+            matches = groups is not None and all(_same_floor(piece, _union([owners[k] for k in group]))
+                                                 for piece, group in zip(desired, groups, strict=True))
+        except ShapelyError:
+            trace['ownership_difference'] = ownership_difference(desired, owners, groups)
+            raise
+        if not matches:
+            trace['ownership_difference'] = ownership_difference(desired, owners, groups)
             return reject('crosses_area')
         trace.update(published_groups=groups, published_side_piece_counts=published_counts)
         operation = 'round_endpoints'
@@ -244,6 +250,8 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
         match = next((i for i in permutations if _same_floor(desired[i], actual[0]) and
                       _same_floor(desired[1-i], actual[1])), None)
         if match is None:
+            trace['grid_comparison'] = compare_rounding(core, desired, actual, (stroke, rounded), frame,
+                                                        budget, fixed_order=require_sides)
             return reject('rounding_moves_boundary')
         trace['side_piece_counts'] = [rounded_counts[match], rounded_counts[1-match]]
         operation = 'floor_grid'
@@ -297,7 +305,8 @@ def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, 
             outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget, require_sides=True)
             if outcome is None:
                 trace.update({k: subtrace[k] for k in ('stage','endpoints','piece_count','reason','cell')})
-                for key in ('error_step','published_piece_count','published_groups','published_side_piece_counts'):
+                for key in ('error_step','published_piece_count','published_groups','published_side_piece_counts',
+                            'grid_comparison','ownership_difference'):
                     if key in subtrace:
                         trace[key] = subtrace[key]
                 trace['failed_component'] = n

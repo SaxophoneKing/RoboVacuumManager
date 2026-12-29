@@ -344,3 +344,69 @@ class FirstEditTests(unittest.TestCase):
         self.assertIsNotNone(result, trace)
         self.assertEqual(trace['piece_count'], 4)
         self.assertCountEqual(trace['side_piece_counts'], [1,3])
+
+    def test_grid_equivalent_rounding_is_reported_but_does_not_pass_exact_check(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = box(0,0,24,24)
+        edge = 8.016
+        owners, _, fp, _ = fixture({'a':box(0,0,edge,24), 'b':box(edge,0,24,24)}, {})
+        budget = {'grid':1000}
+        result, trace = finite.assess_stroke(core, owners, LineString([(edge,0),(edge,24)]), fp.frame, budget)
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'], 'rounding_moves_boundary')
+        grid = trace['grid_comparison']
+        self.assertEqual(grid['status'], 'equivalent')
+        self.assertEqual((grid['compared'], grid['changed'], grid['ambiguous'], grid['partial']), (36,0,0,0))
+        self.assertEqual(grid['marks'], [])
+        self.assertEqual(budget['grid'], 1000)
+
+    def test_grid_comparison_marks_changed_owner_cells_and_does_not_turn_ties_into_changes(self):
+        from shapely.geometry import LineString
+        diag = import_module('vm_adapter_test.native_cut_diagnostics')
+        core = box(0,0,24,24)
+        _, _, fp, _ = fixture({'a':core}, {})
+        for x1, status in ((10.02, 'changed'), (10, 'ambiguous')):
+            x0 = 9.98
+            before = [box(0,0,x0,24),box(x0,0,24,24)]
+            after = [box(0,0,x1,24),box(x1,0,24,24)]
+            lines = [LineString([(x,0),(x,24)]) for x in (x0,x1)]
+            result = diag.compare_rounding(core,before,after,lines,fp.frame,{},fixed_order=True)
+            self.assertEqual(result['status'], status)
+            self.assertEqual((result['changed'],result['ambiguous']), (6,0) if status=='changed' else (0,6))
+            self.assertEqual({cell['column'] for cell in result['marks']}, {3})
+            self.assertEqual({cell['row'] for cell in result['marks']}, set(range(1,7)))
+
+    def test_partial_cells_that_rounding_affects_are_not_grid_equivalent(self):
+        from shapely.geometry import LineString
+        diag = import_module('vm_adapter_test.native_cut_diagnostics')
+        core = box(0,0,24,11)
+        _, _, fp, _ = fixture({'a':core}, {})
+        x0, x1 = 8.016, 8
+        before = [box(0,0,x0,11),box(x0,0,24,11)]
+        after = [box(0,0,x1,11),box(x1,0,24,11)]
+        result = diag.compare_rounding(core,before,after,[LineString([(x,0),(x,11)]) for x in (x0,x1)],fp.frame,{})
+        self.assertEqual(result['status'], 'ambiguous')
+        self.assertEqual((result['changed'],result['ambiguous'],result['partial']), (0,0,1))
+        self.assertEqual([(c['row'],c['column'],c['kind']) for c in result['marks']], [(3,3,'partial')])
+
+    def test_ownership_difference_identifies_only_floor_on_wrong_proposed_side(self):
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        a, b = box(0,0,12,24), box(12,0,24,24)
+        core = a.union(b)
+        overhang = box(12,4,16,8)
+        owners = {'kitchen':a.union(overhang), 'dining':b.difference(overhang)}
+        _, _, fp, _ = fixture(owners, {})
+        result, trace = finite.assess_stroke(core, owners, LineString([(12,0),(12,24)]), fp.frame, {'grid':1000})
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'], 'crosses_area')
+        self.assertEqual(trace['stage'], 'published')
+        diag = trace['ownership_difference']
+        self.assertEqual(diag['status'], 'measured')
+        patch, = diag['patches']
+        self.assertEqual((patch['published_keys'], patch['proposed_keys']), (['kitchen'], ['dining']))
+        self.assertEqual(patch['area_px2'], 16)
+        polygon = [[(p['x'],p['y']) for p in ring] for ring in patch['polygons'][0]]
+        self.assertTrue(Polygon(polygon[0], polygon[1:]).equals(overhang))
+        self.assertNotIn('grid_comparison',trace)

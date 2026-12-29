@@ -345,3 +345,23 @@ test('four floor pieces are reported as two published zones even if rounding fai
   assert.match(text,/Published grouping: two zones \(Kitchen: 3 floor piece\(s\) \/ Dining room: 1 floor piece\(s\)\)/);
   assert.match(text,/rounded line moves the published boundary/);
 });
+
+test('grid equivalence is diagnostic and changed-cell or ownership overlays stay readable',()=>{
+  const {e}=draftEditor();
+  const trial={joined:true,stage:'rounded',endpoints:[{x:1,y:2},{x:9,y:2}],crossings:[],span_count:0,piece_count:2,
+    reason:'rounding_moves_boundary',grid_comparison:{status:'equivalent',changed:0,ambiguous:0,partial:0,marks:[]}};
+  assert.match(e._trialSummary(trial),/Grid-equivalent.*0 changed floor-cell owners.*Exact boundary check still blocked/);
+  trial.grid_comparison={status:'changed',changed:1,ambiguous:1,partial:0,cell_size:4,
+    marks:[{kind:'changed',x:4,y:8},{kind:'ambiguous',x:8,y:8}]};
+  const sketch=e.q('sketch');e._drawNativeTrial(trial,sketch);
+  assert.deepEqual(sketch.children.filter(el=>el.tag==='rect').map(el=>el.attributes.fill),['#e11d48','#f97316']);
+  assert.match(e.q('native-overlay-notice').textContent,/1 changed floor-cell owner\(s\), 1 ambiguous/);
+  sketch.replaceChildren();
+  trial.stage='published';trial.reason='crosses_area';delete trial.grid_comparison;
+  trial.ownership_difference={status:'measured',patches:[{published:['Kitchen'],proposed:['Dining'],area_px2:1,
+    polygons:[[[{x:1,y:2},{x:2,y:2},{x:2,y:3},{x:1,y:3}]]]}]};
+  e._drawNativeTrial(trial,sketch);
+  assert.ok(sketch.children.some(el=>el.tag==='path'&&el.attributes.fill==='#d946ef'));
+  assert.match(e.q('native-overlay-notice').textContent,/Kitchen → Dining: 1 map px²/);
+  assert.match(e.q('native-overlay-notice').textContent,/Read-only preview/);
+});
