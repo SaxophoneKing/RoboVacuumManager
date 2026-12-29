@@ -304,3 +304,22 @@ test('rejected finite stroke can be inspected without writes or a valid candidat
   e.dirty=true;e._drawRobot();
   assert.equal(e.q('native-overlay-notice').hidden,true);
 });
+
+test('engine error still draws endpoints and labels unavailable counts without implying a cut',()=>{
+  const {e,calls}=draftEditor();
+  e._data.published=true;e._data.published_revision=7;
+  const trial={endpoints:[{x:1,y:2},{x:4,y:2}],crossings:[],span_count:null,
+    piece_count:null,published_piece_count:2,stage:'rounded',reason:'geometry_check_failed',error_step:'rounded_split'};
+  e._nativeReport={status:'blocked',first_edit:{candidate:null,segments:[{
+    segment:3,components:9,protected:false,overlaps:[],checks:[],attempts:[trial],
+  }]}};
+  e._renderFirstEdit(e._nativeReport);
+  const button=e.q('native-segments').children[0].children[0].children[1].children[0].children[1];
+  button.onclick();
+  assert.equal(e.q('sketch').children.filter(el=>el.tag==='circle').length,2);
+  assert.equal(e.q('sketch').children.some(el=>el.attributes.stroke==='#ffcc40'),false);
+  assert.match(e.q('native-overlay-notice').textContent,/piece count unavailable \(published stroke produced 2\)/);
+  assert.match(e.q('native-overlay-notice').textContent,/splitting the connected floor after rounding/);
+  assert.match(e.q('native-overlay-notice').textContent,/Endpoints only/);
+  assert.equal(calls.length,0);
+});

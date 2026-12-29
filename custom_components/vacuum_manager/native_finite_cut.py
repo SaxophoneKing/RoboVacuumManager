@@ -5,6 +5,7 @@ from math import ceil, floor
 
 import numpy as np
 from shapely import contains_xy, intersection, intersects_xy, union_all
+from shapely.errors import ShapelyError
 from shapely.geometry import LineString
 from shapely.ops import linemerge, split
 
@@ -85,35 +86,72 @@ def _grid_check(core, parts, strokes, frame, budget):
     return None, None
 
 
-def assess_stroke(core, owners, stroke, frame, budget):
-    """Return an exact finite divide or diagnostic for the actual tested stage."""
-    def diagnostic(line, stage, pieces, reason=None, cell=None):
-        crossed = line.intersection(core).difference(core.boundary)
-        return {'endpoints': _preview_lines(line)[0], 'crossings': _preview_lines(crossed)[:16],
-                'span_count':sum(1 for _ in _lines(crossed)), 'piece_count':len(pieces), 'stage':stage,
-                'reason':reason, 'cell':cell}
+def start_stroke_trace(stroke):
+    """Capture the input before calling any split, clip, or ownership operation."""
+    return {'endpoints': [{'x': x, 'y': y} for x, y in stroke.coords],
+            'crossings': [], 'span_count': None, 'piece_count': None, 'stage': 'published',
+            'reason': None, 'cell': None}
 
-    desired = list(split(core, _nudge(stroke)).geoms)
-    if len(desired) != 2:
-        return None, diagnostic(stroke, 'published', desired, 'finite_piece_count')
-    groups = [[], []]
-    for key, owner in owners.items():
-        hits = [i for i, piece in enumerate(desired) if _same(intersection(piece, owner, grid_size=GRID), owner)]
-        if len(hits) != 1:
-            return None, diagnostic(stroke, 'published', desired, 'crosses_area')
-        groups[hits[0]].append(key)
-    if not all(groups) or any(not _same(piece, union_all([owners[k] for k in group], grid_size=GRID))
-                              for piece, group in zip(desired, groups, strict=True)):
-        return None, diagnostic(stroke, 'published', desired, 'incomplete_target')
-    rounded = _rounded_stroke(stroke, frame)
-    if rounded is None:
-        return None, diagnostic(stroke, 'published', desired, 'invalid_coordinates')
-    actual = list(split(core, _nudge(rounded)).geoms)
-    if len(actual) != 2:
-        return None, diagnostic(rounded, 'rounded', actual, 'rounding_changes_cut')
-    if not any(_same(desired[i], actual[0]) and _same(desired[1-i], actual[1]) for i in range(2)):
-        return None, diagnostic(rounded, 'rounded', actual, 'rounding_moves_boundary')
-    reason, cell = _grid_check(core, desired, (stroke, rounded), frame, budget)
-    if reason:
-        return None, diagnostic(rounded, 'rounded', actual, reason, cell)
-    return (desired, groups, rounded), diagnostic(rounded, 'rounded', actual)
+
+def _clip_crossings(core, stroke, trace):
+    # Rendering is independent of the verdict. A failed clip must not hide the
+    # endpoints, invalidate a verified cut, or be reported as zero crossings.
+    trace.update(crossings=[], span_count=None, crossings_unavailable=False)
+    try:
+        crossed = stroke.intersection(core).difference(core.boundary)
+        trace['crossings'] = _preview_lines(crossed)[:16]
+        trace['span_count'] = sum(1 for _ in _lines(crossed))
+    except ShapelyError:
+        trace.update(crossings=[], span_count=None, crossings_unavailable=True)
+
+
+def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
+    """Return the exact divide or a trace with the stage that stopped it."""
+    if trace is None:
+        trace = start_stroke_trace(stroke)
+
+    def reject(reason, cell=None):
+        trace.update(reason=reason, cell=cell)
+        return None, trace
+
+    _clip_crossings(core, stroke, trace)
+    operation = 'published_split'
+    try:
+        desired = list(split(core, _nudge(stroke)).geoms)
+        trace['piece_count'] = len(desired)
+        if len(desired) != 2:
+            return reject('finite_piece_count')
+        groups = [[], []]
+        operation = 'published_ownership'
+        for key, owner in owners.items():
+            hits = [i for i, piece in enumerate(desired) if _same(intersection(piece, owner, grid_size=GRID), owner)]
+            if len(hits) != 1:
+                return reject('crosses_area')
+            groups[hits[0]].append(key)
+        operation = 'published_coverage'
+        if not all(groups) or any(not _same(piece, union_all([owners[k] for k in group], grid_size=GRID))
+                                  for piece, group in zip(desired, groups, strict=True)):
+            return reject('incomplete_target')
+        operation = 'round_endpoints'
+        rounded = _rounded_stroke(stroke, frame)
+        if rounded is None:
+            return reject('invalid_coordinates')
+        trace.update(stage='rounded', endpoints=[{'x': x, 'y': y} for x, y in rounded.coords],
+                     published_piece_count=len(desired), piece_count=None)
+        _clip_crossings(core, rounded, trace)
+        operation = 'rounded_split'
+        actual = list(split(core, _nudge(rounded)).geoms)
+        trace['piece_count'] = len(actual)
+        if len(actual) != 2:
+            return reject('rounding_changes_cut')
+        operation = 'rounded_comparison'
+        if not any(_same(desired[i], actual[0]) and _same(desired[1-i], actual[1]) for i in range(2)):
+            return reject('rounding_moves_boundary')
+        operation = 'floor_grid'
+        reason, cell = _grid_check(core, desired, (stroke, rounded), frame, budget)
+        if reason:
+            return reject(reason, cell)
+    except ShapelyError:
+        trace['error_step'] = operation
+        return reject('geometry_check_failed')
+    return (desired, groups, rounded), trace

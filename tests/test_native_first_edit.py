@@ -161,3 +161,52 @@ class FirstEditTests(unittest.TestCase):
         self.assertEqual(trace['stage'], 'rounded')
         self.assertAlmostEqual(trace['endpoints'][0]['x'], 8.0)
         self.assertEqual(trace['piece_count'], 2)
+
+    def test_split_error_keeps_segment_attempt_endpoints_and_crossed_floor(self):
+        from shapely.errors import GEOSException
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        shape = box(0, 0, 24, 24)
+        inputs = fixture({'a': box(0, 0, 12, 24), 'b': box(12, 0, 24, 24)}, {3: shape})
+        with patch.object(finite, 'split', side_effect=GEOSException('do not expose raw exceptions')):
+            result = review.first_edit_review(*inputs)
+        self.assertIsNone(result['candidate'])
+        trace, = result['segments'][0]['attempts']
+        self.assertEqual(trace['endpoints'], [{'x':12, 'y':0}, {'x':12, 'y':24}])
+        self.assertEqual((trace['span_count'], trace['piece_count']), (1, None))
+        self.assertEqual((trace['stage'], trace['error_step']), ('published', 'published_split'))
+        self.assertEqual(trace['reason'], 'geometry_check_failed')
+        self.assertNotIn('do not expose', str(result))
+
+    def test_rounded_split_error_retains_both_count_states(self):
+        from shapely.errors import GEOSException
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        shape = box(0, 0, 24, 24)
+        inputs = fixture({'a': box(0, 0, 12, 24), 'b': box(12, 0, 24, 24)}, {3: shape})
+        original = finite.split
+        def split_or_error(core, line):
+            if split_mock.call_count == 2:
+                raise GEOSException('rounded split error')
+            return original(core, line)
+
+        with patch.object(finite, 'split', side_effect=split_or_error) as split_mock:
+            result = review.first_edit_review(*inputs)
+        self.assertIsNone(result['candidate'])
+        trace, = result['segments'][0]['attempts']
+        self.assertEqual(trace['error_step'], 'rounded_split')
+        self.assertEqual(trace['stage'], 'rounded')
+        self.assertEqual(trace['published_piece_count'], 2)
+        self.assertIsNone(trace['piece_count'])
+
+    def test_clipping_preview_error_does_not_remove_trace_or_change_verdict(self):
+        from shapely.errors import GEOSException
+        from shapely.geometry import LineString
+        shape = box(0, 0, 24, 24)
+        inputs = fixture({'a': box(0, 0, 12, 24), 'b': box(12, 0, 24, 24)}, {3: shape})
+        with patch.object(LineString, 'intersection', side_effect=GEOSException('clip error')):
+            result = review.first_edit_review(*inputs)
+        trace = result['candidate']['trace']
+        self.assertTrue(trace['crossings_unavailable'])
+        self.assertEqual(trace['crossings'], [])
+        self.assertIsNone(trace['span_count'])
+        self.assertEqual(trace['piece_count'], 2)
+        self.assertIsNone(trace['reason'])
