@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.7 / build b9599b436b9741b91cb4
+// Vacuum Manager Room Editor 0.3.8 / build bbd538283acdefe0d9bc
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'b9599b436b9741b91cb4';
+const ROOM_BUILD = 'bbd538283acdefe0d9bc';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -137,6 +137,32 @@ const option = (value,label) => new Option(label,value);
 const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
+const FIRST_EDIT_CHECKS = {
+  detached_floor:'The segment or proposed result contains disconnected floor pieces',
+  no_boundary_inside:'No published divider lies inside this segment',
+  no_adjacent_unmatched:'No adjacent unmatched segment shares an edge',
+  no_straight_transition:'No straight published transition was found inside this segment',
+  crosses_area:'The line would cut through a published Space',
+  not_two_pieces:'The line does not divide the segment into two pieces',
+  multi_span_cut:'The line crosses too many separate floor pieces',
+  disconnected_cut:'The intended sides do not share one continuous straight edge',
+  invalid_coordinates:'The endpoints are outside the usable coordinate range after rounding',
+  rounding_changes_cut:'Rounding changes how the segment splits',
+  rounding_moves_boundary:'The rounded line moves the published boundary',
+  finite_line_does_not_split:'The two finite endpoints do not reproduce the published cut',
+  grid_tie:'The line passes through an ambiguous floor-cell centre',
+  grid_changed:'Rounding puts a floor-cell centre on the wrong side',
+  no_floor_cell:'One side has no traversable floor-cell centre',
+  partial_cell:'The rounded line moves a partly traversable floor cell',
+  merge_removes_published_edge:'The shared edge includes a divider that must be kept',
+  merge_no_followup:'No exact follow-up divide was found after this proposed merge',
+  incomplete_target:'The published Spaces do not cover this proposed merge exactly',
+  geometry_check_failed:'The geometry could not be verified',
+  search_limit:'The divide search reached its limit',
+  grid_limit:'The floor-grid check reached its limit',
+  merge_search_limit:'The merge search reached its limit',
+  unsegmented:'This floor has no current Roborock segment ID',
+};
 const matchesSize = (a,b) => Array.isArray(a)&&a[0]===b[0]&&a[1]===b[1];
 
 class VacuumManagerRoomEditor extends HTMLElement {
@@ -216,7 +242,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <div id="native-report" hidden>
             <p id="native-summary" role="status"></p>
             <h3>Published Area names and robot segments</h3><ul id="native-areas"></ul>
-            <h3>Simulated boundary edits</h3><ol id="native-steps"></ol>
+            <h3>First boundary edit (read-only)</h3>
+            <p id="native-first"></p>
+            <button type="button" id="native-show-line" hidden aria-pressed="false">Show candidate edge on map</button>
+            <h3>Current segment diagnostics</h3><ul id="native-segments"></ul>
+            <h3>Full layout simulation</h3><ol id="native-steps"></ol>
             <p id="native-blockers"></p>
           </div>
         </section>
@@ -246,6 +276,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bindRobot(){
     this.q('native-check').onclick=()=>void this._checkNative();
+    this.q('native-show-line').onclick=()=>{
+      if(!this._canShowNativeLine())return;
+      this._showNativeLine=!this._showNativeLine;this._render();
+      if(this._showNativeLine)this.q('map').scrollIntoView?.({block:'nearest'});
+    };
     this.q('robot-start').onclick=()=>void this._startRobotDraft();
     for(const id of ['divide','merge'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
     this.q('robot-cancel').onclick=()=>this._cancelRobot();
@@ -485,6 +520,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this._source.unresolved||this._needsRefresh)rim.setAttribute('stroke','#e69f00');
     rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
     const pending=this.pending, choice=pending?.choices[pending.choice];
+    if(this._showNativeLine&&this._canShowNativeLine())for(const line of this._nativeReport.first_edit.candidate.lines){
+      sketch.append(this._surfaceLine(line,'#202020',6,false),this._surfaceLine(line,'#ffcc40',3,true));
+    }
     for(const [i,r] of this.regions.entries()){
       if(pending&&(r.id===pending.first||r.id===pending.other))continue;
       const selected=r.id===this.selected,el=this._path(r.polygons,COLORS[i%COLORS.length],pending?'.20':selected?'.56':'.35',selected);
@@ -666,7 +704,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   async _checkNative(){
     if(!this._canCheckNative())return;
-    this._nativeReport=null;
+    this._nativeReport=null;this._showNativeLine=false;
     this._setStatus('Reading the active Roborock map and room names. No changes will be sent.');
     await this._perform(async()=>{
       const report=await this._robotRequest('native_preflight',{published_revision:this._data.published_revision});
@@ -676,16 +714,55 @@ class VacuumManagerRoomEditor extends HTMLElement {
       };
     });
   }
+  _canShowNativeLine(){
+    return Boolean(this._nativeReport?.first_edit?.candidate?.lines?.length&&this._data?.published&&
+      !this.dirty&&this._canCheckNative());
+  }
+  _renderFirstEdit(report){
+    const diagnostic=report.first_edit, candidate=diagnostic?.candidate;
+    const show=this.q('native-show-line');show.hidden=!this._canShowNativeLine();
+    show.setAttribute('aria-pressed',String(!show.hidden&&Boolean(this._showNativeLine)));
+    show.textContent=this._showNativeLine?'Hide candidate edge':'Show candidate edge on map';
+    const segments=this.q('native-segments');segments.replaceChildren();
+    for(const {segment,protected:keep,components,overlaps,checks} of diagnostic?.segments||[]){
+      const row=document.createElement('li'), details=document.createElement('details'), summary=document.createElement('summary');
+      const label=segment==null?'Unsegmented floor':`Segment ${segment}`;
+      summary.textContent=`${label}${keep?' — protected exact match':''} · ${components} floor piece(s)`+
+        (overlaps.length?` · ${overlaps.map(a=>a.name).join(', ')}`:'');
+      details.append(summary);
+      const entries=document.createElement('ul');
+      for(const a of overlaps){
+        const item=document.createElement('li');
+        item.textContent=`${a.name}: ${a.segment_percent}% of this floor, ${a.space_percent}% of the published Space`;
+        entries.append(item);
+      }
+      for(const {reason,count,cell} of checks){
+        const item=document.createElement('li');
+        item.textContent=(FIRST_EDIT_CHECKS[reason]||reason)+
+          (cell?` (example: grid row ${cell.row}, column ${cell.column})`:'')+(count>1?` — ${count} occurrences`:'');
+        entries.append(item);
+      }
+      details.append(entries);row.append(details);segments.append(row);
+    }
+    this.q('native-first').textContent=candidate?
+      `${candidate.kind==='split'?'Divide':'Merge'} robot segment(s) ${candidate.segments.join(' + ')}. `+
+      (candidate.completed.length?`Would complete: ${candidate.completed.join(', ')}. `:'')+
+      `Affected Spaces: ${candidate.groups.map(names=>names.join(' + ')).join(' / ')}. `+
+      (candidate.needs_followup_split?'This merge would prepare a later divide, not finish these Spaces. ':'')+
+      'No matched segment is included. Geometry only; firmware acceptance is unverified.':
+      report.status==='matches'?'No boundary edit needed.':
+      `No exact first edit found${diagnostic?.limited?' within the search limit':''}. Expand a segment to see its overlaps and rejected checks.`;
+  }
   _renderNative(){
     this.q('native-sync').hidden=!this._data?.published_revision;
     this.q('native-check').disabled=!this._canCheckNative();
     const report=this._nativeReport;
     this.q('native-report').hidden=!report;
     if(!report)return;
+    this._renderFirstEdit(report);
     const descriptions={matches:'Boundaries already match.',planned:'A complete boundary change was simulated.',
       partial:'Only part of the boundary change could be simulated.',blocked:'No complete boundary change was verified.'};
-    const candidate=report.one_edit_candidate?' One exact single-edit candidate was found.':
-      report.status==='matches'?'':' No single-edit write candidate was verified for the complete layout.';
+    const candidate=report.first_edit?.candidate?' A first edit was found independently of the full simulation.':'';
     this.q('native-summary').textContent=`Published layout ${report.revision}: ${report.robot_count} robot segments / `+
       `${report.target_count} published Spaces. ${descriptions[report.status]||''}${candidate} `+
       'This build checks only; it does not send robot or server edits.'+
