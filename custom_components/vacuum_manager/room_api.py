@@ -19,7 +19,7 @@ from .discovery import discover, map_entries, matching_device_entries, robovac_e
 from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
-from .roborock_footprint import check_versions, read_footprint, select_active_map
+from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
 from .robot_room_draft import (
     prepare_assigned as prepare_robot_assignments,
     prepare_save as prepare_robot_draft, preview as preview_robot_draft,
@@ -39,6 +39,7 @@ def setup_room_api(hass):
     hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
     # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
+    websocket_api.async_register_command(hass, check_lan_session)
 
 
 def _context(hass, connection):
@@ -481,6 +482,33 @@ async def _native_preflight(hass, connection, msg, snap, binding):
             raise ValueError('The binding or Area catalog changed during the sync check. Reload and try again.')
         _source(hass, fresh)
         return result
+
+
+@websocket_api.websocket_command({vol.Required('type'): f'{DOMAIN}/room_layout/lan_session'})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def check_lan_session(hass, connection, msg):
+    """Observe Core's current direct-session flag; never refresh, connect or send."""
+    try:
+        _, selected, _ = _context(hass, connection)
+        check_versions()
+        coord = select_v1_coordinator(*_upstream(hass, selected))
+    except Exception as err:
+        _send_error(connection, msg, err)
+        return
+
+    state = 'unavailable'
+    try:
+        # Core uses RoborockDevice.is_local_connected to distinguish its
+        # direct session from MQTT. Do not use availability, cached map or
+        # HA's historical _has_connected_locally flag as connectivity proof.
+        direct = getattr(getattr(coord, 'device', None), 'is_local_connected', None)
+        if type(direct) is bool:
+            state = 'connected' if direct else 'not_connected'
+    except Exception:
+        # Do not reveal the underlying device/transport exception or address.
+        pass
+    connection.send_result(msg['id'], {'build_id': BUILD_ID, 'state': state})
 
 
 def _check_robot_publish(fp, saved, areas, floors):

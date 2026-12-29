@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.17 / build f17565d421d84658748b
+// Vacuum Manager Room Editor 0.3.18 / build b27efe2c4e4e985774c5
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = 'f17565d421d84658748b';
+const ROOM_BUILD = 'b27efe2c4e4e985774c5';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -271,7 +271,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
         <section id="native-sync" aria-labelledby="native-heading" hidden>
           <h2 id="native-heading">Native sync check</h2>
           <p>Compare the published layout (not draft changes) with a fresh read of the active Roborock map and room names. Nothing is written or renamed.</p>
-          <button type="button" id="native-check">Check native sync</button>
+          <div class="tools">
+            <button type="button" id="native-check">Check native sync</button>
+            <button type="button" id="native-lan-check">Check LAN session</button>
+          </div>
+          <p id="native-lan-status" class="muted" role="status"></p>
           <div id="native-report" hidden>
             <p id="native-summary" role="status"></p>
             <h3>Published Area names and robot segments</h3><ul id="native-areas"></ul>
@@ -308,13 +312,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;
+    this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
   _maybeLoad(){if(this._mounted&&this._hass&&!this._started&&!this._loading){this._started=true;void this._loadRobot();}}
   _setStatus(text,error=false){const n=this.q('status');n.textContent=text;n.dataset.error=String(error);}
   _bindRobot(){
     this.q('native-check').onclick=()=>void this._checkNative();
+    this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-show-line').onclick=()=>{
       if(!this._canShowNativeLine())return;
       this._nativeTrial=null;
@@ -369,7 +374,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin){this._setStatus('A Home Assistant administrator account is required.',true);this._render();return;}
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
-    this.review=false;this._nativeReport=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
+    this.review=false;this._nativeReport=null;this._lanSession=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
     try{
@@ -677,7 +682,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       return ()=>{
         this._data={...this._data,published:true,published_revision:result.published_revision};
         this._catalog={areas:result.areas,floors:result.floors};
-        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;
+        this.regions=result.regions;this.newRooms=[];this.review=false;this._nativeReport=null;this._lanSession=null;
         this._setStatus(`Layout ${result.published_revision} published in Home Assistant. The robot map is unchanged.${
           result.native_sync==='unconfirmed'?' A previous native write remains unconfirmed; check the map before using Space Cleaning.':''}`,
           result.native_sync==='unconfirmed');
@@ -757,6 +762,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
         this._nativeReport=report;
         this._setStatus('Native sync check complete. The published layout and the robot are unchanged.');
       };
+    });
+  }
+  async _checkLanSession(){
+    if(!this._canCheckNative())return;
+    this._lanSession=null;
+    await this._perform(async()=>{
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/lan_session'});
+      if(result.build_id!==ROOM_BUILD)throw new Error('Room editor and backend builds do not match. Reload Home Assistant.');
+      return ()=>{this._lanSession=result.state;};
     });
   }
   _canInspectNativeGeometry(){
@@ -937,6 +951,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _renderNative(){
     this.q('native-sync').hidden=!this._data?.published_revision;
     this.q('native-check').disabled=!this._canCheckNative();
+    this.q('native-lan-check').disabled=!this._canCheckNative();
+    const lanMessages={
+      connected:'Home Assistant reports a direct LAN session to this vacuum.',
+      not_connected:'Home Assistant does not currently report a direct LAN session to this vacuum.',
+      unavailable:'This build could not read the direct LAN session state.'
+    };
+    const lan=this.q('native-lan-status');
+    lan.textContent=this._lanSession?
+      `${Object.hasOwn(lanMessages,this._lanSession)?lanMessages[this._lanSession]:lanMessages.unavailable} `+
+      'No robot command was sent. RPC replies and Divide acceptance were not tested.':
+      'Check Home Assistant’s existing LAN session without sending a robot command.';
     const report=this._nativeReport;
     this.q('native-report').hidden=!report;
     if(!report)return;

@@ -58,16 +58,21 @@ def check_versions():
         raise ValueError("This build cannot verify the installed Roborock parser versions.")
 
 
+def select_v1_coordinator(runtime, device_ids):
+    """Select only the V1 coordinator bound to the exact HA device."""
+    candidates = [c for c in getattr(runtime, "v1", ()) if ("roborock", c.duid) in device_ids]
+    if len(candidates) != 1:
+        raise ValueError("No unique Roborock V1 coordinator for this vacuum.")
+    return candidates[0]
+
+
 def select_active_map(runtime, device_ids, image_uid):
     """Match the exact HA device, Core's V1 image unique ID, and active map flag.
 
     Match the entity's unique ID using Core's current convention; display
     names and HA entity IDs are not authoritative map identities.
     """
-    candidates = [c for c in getattr(runtime, "v1", ()) if ("roborock", c.duid) in device_ids]
-    if len(candidates) != 1:
-        raise ValueError("No unique Roborock V1 coordinator for this vacuum.")
-    coord = candidates[0]
+    coord = select_v1_coordinator(runtime, device_ids)
     home = coord.properties_api.home
     flags = [flag for flag, info in (home.home_map_info or {}).items()
              if type(flag) is int and info.map_flag == flag

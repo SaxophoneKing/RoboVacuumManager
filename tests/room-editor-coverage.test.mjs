@@ -401,3 +401,45 @@ test('native divide payload is display only and hidden when stale or unavailable
   assert.equal(e.q('native-split-context').textContent,'No verified divide.');
   assert.equal(e.q('native-split-payload').hidden,true);
 });
+
+test('LAN check sends only a passive bound-device request and does not touch draft or native previews',async()=>{
+  const {e,calls}=draftEditor();
+  await e._loadRobot();
+  assert.match(e.q('native-lan-status').textContent,/without sending a robot command/);
+  const original=e._hass.callWS, old=e._data, regions=e.regions;
+  let state='connected';
+  e._hass.callWS=async msg=>{
+    if(msg.type!=='vacuum_manager/room_layout/lan_session')return original(msg);
+    calls.push(msg);
+    return {build_id:e.testBuild,state};
+  };
+  await e._checkLanSession();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),{type:'vacuum_manager/room_layout/lan_session'});
+  assert.match(e.q('native-lan-status').textContent,/reports a direct LAN session.*No robot command was sent/);
+  assert.match(e.q('native-lan-status').textContent,/RPC replies and Divide acceptance were not tested/);
+  assert.equal(e._data,old);
+  assert.equal(e.regions,regions);
+  assert.equal(e.q('native-report').hidden,true);
+  state='not_connected';
+  await e._checkLanSession();
+  assert.match(e.q('native-lan-status').textContent,/does not currently report a direct LAN session/);
+  state='unavailable';
+  await e._checkLanSession();
+  assert.match(e.q('native-lan-status').textContent,/could not read the direct LAN session state/);
+  await e._loadRobot();
+  assert.doesNotMatch(e.q('native-lan-status').textContent,/No robot command was sent/);
+});
+
+test('LAN check clears earlier evidence on version mismatch and never dispatches for a non-admin',async()=>{
+  const {e}=draftEditor();
+  await e._loadRobot();
+  e._lanSession='connected';
+  let calls=0;
+  e._hass.callWS=async()=>{calls++;return {build_id:'old',state:'connected'};};
+  await e._checkLanSession();
+  assert.match(e.q('status').textContent,/builds do not match/);
+  assert.match(e.q('native-lan-status').textContent,/without sending a robot command/);
+  e._hass.user.is_admin=false;
+  await e._checkLanSession();
+  assert.equal(calls,1);
+});
