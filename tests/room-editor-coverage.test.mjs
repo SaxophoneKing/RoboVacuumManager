@@ -7,7 +7,8 @@ class FakeElement {
   constructor(tag){this.tag=tag;this.children=[];this.attributes={};this.dataset={};this.style={};}
   setAttribute(key,value){this.attributes[key]=String(value);}
   append(...args){this.children.push(...args);}
-  replaceChildren(...args){this.children=args;}
+  replaceChildren(...args){this.children=args;if(this.tag==='select')this.value=args[0]?.value||'';}
+  get options(){return this.children;}
 }
 function editor(){
   let element;
@@ -259,31 +260,85 @@ test('robot link inventory can be inspected against a stale layout without publi
 });
 
 
-test('boundary planning asks only for read-only published data',async()=>{
-  const e=editor(),sent=[];e._render=()=>{};e._setStatus=()=>{};
-  e._hass={callWS:async msg=>{sent.push(msg);return {boundary_plan:null};}};
+function divisionEditor(){
+  const e=editor(),nodes=new Map();
+  e.canPublish=true;e._data={signature:'frame',layout:{revision:4}};
+  e.q=id=>{
+    if(!nodes.has(id))nodes.set(id,new FakeElement('div'));
+    return nodes.get(id);
+  };
+  for(const id of ['division-pick','native-step','native-block','native-pick'])e.q(id).value='';
+  e.q('native-links').open=true;
+  return e;
+}
+
+const patchChoice={id:'test-key',from_name:'Hallway',to_name:'Living Room',patch:clipped,
+  drawn:[[{x:4,y:0},{x:4,y:6}]],robot:[[{x:6,y:0},{x:6,y:6}]]};
+
+test('division preview compares a complete draft via a non-publishing action',async()=>{
+  const e=divisionEditor(),sent=[];e._render=()=>{};e._setStatus=()=>{};
+  const data={suggestions:[patchChoice],boundary_plan:{steps:[],blockers:[]}};
+  e._hass={callWS:async msg=>{sent.push(msg);return data;}};
   await e._inspectNative(true);
   assert.equal(sent.length,1);
-  assert.equal(sent[0].type,'vacuum_manager/room_layout/native_links');
-  assert.equal(sent[0].plan_boundaries,true);
+  assert.equal(sent[0].type,'vacuum_manager/room_layout/draft');
+  assert.equal(sent[0].action,'division_review');
+  assert.equal(sent[0].signature,'frame');
+  assert.equal(sent[0].revision,4);
+  assert.equal(e.dirty,true);
+  assert.equal(e._currentDivision(),data);
+  e.canPublish=false;
+  await e._inspectNative(true);
+  assert.equal(sent.length,1);
 });
 
-test('a boundary is highlighted only on the same published frame and revision',()=>{
-  const e=editor(),step={kind:'split',lines:[]};
-  e.dirty=false;e._data={signature:'frame',layout:{revision:4}};
-  e._native={signature:'frame',revision:4,footprint:'token',boundary_plan:{steps:[step]}};
-  e.q=id=>({'native-links':{open:true},'native-step':{value:'0'}}[id]);
+test('both divider overlays and projected steps are bound to the reviewed draft and map',()=>{
+  const e=divisionEditor(),step={kind:'split',lines:[]};e.points=[];
+  e._division={binding:{regions:e.regions,plans:e.newRooms,signature:'frame',revision:4,footprint:'token'},
+    data:{suggestions:[patchChoice],boundary_plan:{steps:[step],blockers:[]}}};
+  e.q('native-step').value='0';
   assert.equal(e._nativePlanStep(),step);
-  e.dirty=true;
+  e.q('division-pick').value=patchChoice.id;e._showNativeLayer('division-pick');
   assert.equal(e._nativePlanStep(),null);
-  e.dirty=false;e._data.layout.revision=5;
-  assert.equal(e._nativePlanStep(),null);
+  e._draw();
+  const [patch,drawn,robot]=e.q('sketch').children;
+  assert.equal(patch.attributes['fill'],'#ee853b');assert.equal(patch.attributes['stroke'],'none');
+  assert.equal(drawn.attributes['stroke'],'white');assert.ok(drawn.attributes['stroke-dasharray']);
+  assert.equal(robot.attributes['stroke'],'#ff79da');
+  e.regions=[...e.regions];
+  assert.equal(e._currentDivision(),null);
+  e.regions=e._division.binding.regions;
+  e._data.layout.revision=5;
+  assert.equal(e._currentDivision(),null);
+});
+
+test('Keep performs no update; Use applies one undoable draft action and recalculates',async()=>{
+  const e=divisionEditor(),sent=[];e._render=()=>{};e._setStatus=()=>{};e._cancel=()=>{};e.undo=[];
+  const divided={suggestions:[patchChoice],boundary_plan:{steps:[],blockers:[]}};
+  const changed=e.regions.map(r=>({...r}));
+  e._hass={callWS:async msg=>{
+    sent.push(msg);
+    if(msg.action==='division_apply')return {regions:changed,issues:[],can_publish:true};
+    return sent.length===3?{...divided,suggestions:[]}:divided;
+  }};
+  await e._reviewDivisions();
+  e.q('division-pick').value=patchChoice.id;
+  const prior=e.regions;e._keepDivision();
+  assert.equal(e.regions,prior);assert.equal(sent.length,1);assert.equal(e.undo.length,0);
+  e._keptDivisions.clear();e.q('division-pick').value=patchChoice.id;
+  await e._applyDivision();
+  assert.deepEqual(sent.map(m=>m.action),['division_review','division_apply','division_review']);
+  assert.equal(sent[1].division_choice,patchChoice.id);
+  assert.ok(sent.every(m=>m.type==='vacuum_manager/room_layout/draft'));
+  assert.equal(e.undo[0].regions,prior);
+  assert.equal(e.regions,changed);
+  assert.equal(e._currentDivision().suggestions.length,0);
 });
 
 test('native plan shows overlap, protected rooms, and a concrete blocked grid cell',()=>{
   const e=editor();e.dirty=false;
   const nodes=new Map();
-  e.q=id=>{if(!nodes.has(id))nodes.set(id,new FakeElement('div'));return nodes.get(id);};
+  e.q=id=>{if(!nodes.has(id))nodes.set(id,new FakeElement(id==='native-block'||id==='native-step'?'select':'div'));return nodes.get(id);};
   const plan={robot_count:2,target_count:3,projected_count:2,status:'blocked',steps:[],unplanned:['Dining','Kitchen'],
     inventory:[{segment:'1',areas:['Bedroom'],protected:true},{segment:'3',areas:['Dining','Kitchen'],protected:false}],
     blockers:[{segment:'3',areas:['Dining','Kitchen'],checks:[{reason:'grid_changed',count:1,cell:{row:4,column:7}}]}]};
@@ -291,6 +346,6 @@ test('native plan shows overlap, protected rooms, and a concrete blocked grid ce
   assert.match(e.q('native-plan-inventory').children[0].textContent,/Bedroom.*protected/);
   assert.match(e.q('native-plan-blockers').children[0].textContent,/segment 3.*Dining, Kitchen.*grid column 7, row 4/);
   assert.match(e.q('native-plan-summary').textContent,/No edits sent/);
-  e._renderNativePlan({boundary_plan:plan},true);
+  e._renderNativePlan(null,true);
   assert.equal(e.q('native-plan').hidden,true);
 });
