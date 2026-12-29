@@ -210,3 +210,84 @@ class FirstEditTests(unittest.TestCase):
         self.assertIsNone(trace['span_count'])
         self.assertEqual(trace['piece_count'], 2)
         self.assertIsNone(trace['reason'])
+
+    def test_ownership_verifies_the_complete_sides_without_pairwise_polygon_clipping(self):
+        from shapely.errors import GEOSException
+        from shapely.geometry import LineString
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        core = box(0, 0, 24, 24)
+        a, b = box(0, 0, 12, 24), box(12, 0, 24, 24)
+        _,_,fp,_ = fixture({'a':a, 'b':b}, {})
+        line = LineString([(12, 0), (12, 24)])
+        # If the old owner/side overlay were used here it would throw. The
+        # new checker assigns labels first and verifies both full sides.
+        with patch.object(finite, 'intersection', side_effect=GEOSException('owner clip failure')):
+            result, trace = finite.assess_stroke(core, {'a':a, 'b':b}, line, fp.frame, {'grid':1000})
+            self.assertIsNotNone(result)
+            self.assertIsNone(trace['reason'])
+            overhang = box(14, 0, 16, 4)
+            result, trace = finite.assess_stroke(core, {'a':a.union(overhang), 'b':b.difference(overhang)},
+                                                 line, fp.frame, {'grid':1000})
+        self.assertIsNone(result)
+        self.assertEqual(trace['reason'], 'crosses_area')
+        self.assertEqual(trace['piece_count'], 2)
+
+    def test_floor_comparison_fallback_does_not_accept_a_moved_boundary(self):
+        from shapely.errors import GEOSException
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        with patch.object(finite, '_same', side_effect=GEOSException('overlay failure')):
+            core = box(0, 0, 12, 20)
+            self.assertTrue(finite._same_floor(core, box(0, 0, 12.0000001, 20)))
+            self.assertFalse(finite._same_floor(core, box(0, 0, 12.08, 20)))
+
+    def test_one_joined_stroke_checks_three_components_and_carries_two_detached_pieces(self):
+        # Three floor spans along one divider, with two short gaps. The two
+        # Kitchen pieces lie away from the finite stroke and are kept whole.
+        components = [box(0, 0, 8, 24), box(12, 0, 24, 24), box(28, 0, 60, 24)]
+        core = unary_union(components)
+        islands = box(8, 32, 16, 36).union(box(48, 32, 60, 36))
+        areas = {'kitchen':core.intersection(box(0, 0, 60, 12)).union(islands),
+                 'dining':core.intersection(box(0, 12, 60, 24))}
+        report = review.first_edit_review(*fixture(areas, {3:core.union(islands)}))
+        candidate = report['candidate']
+        self.assertEqual(candidate['segments'], [3])
+        self.assertCountEqual(candidate['completed'], ['Kitchen','Dining'])
+        self.assertEqual((candidate['detached_kept'], candidate['detached_unresolved']), (2,0))
+        trace = candidate['trace']
+        self.assertTrue(trace['joined'])
+        self.assertEqual((trace['checked_components'], trace['span_count'], trace['piece_count']), (3,3,6))
+        self.assertEqual(trace['endpoints'], [{'x':0, 'y':12},{'x':60, 'y':12}])
+
+    def test_joined_stroke_rejects_unrelated_floor_between_spans(self):
+        a, b = box(0, 0, 8, 24), box(20, 0, 32, 24)
+        core = a.union(b)
+        brick = box(12, 8, 16, 16)
+        areas = {'kitchen':core.intersection(box(0, 0, 32, 12)).union(brick),
+                 'dining':core.intersection(box(0, 12, 32, 24))}
+        report = review.first_edit_review(*fixture(areas, {3:core.union(brick)}))
+        trace = next(t for t in report['segments'][0]['attempts'] if t.get('joined'))
+        self.assertEqual(trace['reason'], 'joined_touches_other_floor')
+        self.assertEqual(trace['span_count'], 3)
+        self.assertFalse(report['candidate'] and report['candidate']['trace'].get('joined'))
+
+    def test_joined_discovery_allows_small_direction_drift_but_does_not_move_endpoints(self):
+        finite = import_module('vm_adapter_test.native_finite_cut')
+        # Short synthetic seam spans have slightly different measured slopes.
+        spans = [(0,40,10,8), (44,52,7.801,7.401), (56,64,7.198,6.798)]
+        lower = [Polygon([(x,0),(ex,0),(ex,ey),(x,y)]) for x,ex,y,ey in spans]
+        upper = [Polygon([(x,y),(ex,ey),(ex,24),(x,24)]) for x,ex,y,ey in spans]
+        joined = list(finite.finite_strokes({'a':unary_union(lower), 'b':unary_union(upper)}, bridges_only=True))
+        (line, is_joined), = joined
+        self.assertTrue(is_joined)
+        self.assertEqual(list(line.coords)[0], (0,10))
+        self.assertAlmostEqual(list(line.coords)[-1][1], 6.798)
+
+    def test_joined_stroke_cannot_cross_a_protected_segment_in_a_gap(self):
+        core = box(0,0,8,24).union(box(20,0,32,24))
+        protected = box(12,8,16,16)
+        areas = {'kitchen':core.intersection(box(0,0,32,12)),
+                 'dining':core.intersection(box(0,12,32,24)), 'bedroom':protected}
+        report = review.first_edit_review(*fixture(areas, {1:protected, 3:core}))
+        self.assertTrue(report['segments'][0]['protected'])
+        trace = next(t for t in report['segments'][1]['attempts'] if t.get('joined'))
+        self.assertEqual(trace['reason'], 'joined_crosses_outside_segment')

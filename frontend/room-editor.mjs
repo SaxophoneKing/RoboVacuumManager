@@ -10,6 +10,9 @@ const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple
 const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
+  joined_crosses_outside_segment:'The joined stroke crosses floor outside the selected native segment',
+  joined_touches_other_floor:'The joined stroke crosses a component that is not shared by both intended Spaces',
+  joined_rounding_changes_components:'Rounding changes which connected floor components the joined stroke crosses',
   seam_extraction_failed:'The geometry engine could not extract a divider from the published boundaries',
   finite_piece_count:'The finite stroke did not produce exactly two floor pieces',
   detached_floor:'This merge would involve disconnected floor pieces and was not modeled',
@@ -42,6 +45,8 @@ const FIRST_EDIT_CHECKS = {
   unsegmented:'This floor has no current Roborock segment ID',
 };
 const STROKE_STEPS = {
+  joined_components:'checking which connected floor components the joined stroke crosses',
+  joined_coverage:'verifying full floor coverage after joining the checked sides',
   published_split:'splitting the connected floor with the published stroke',
   published_ownership:'checking published Space ownership',
   published_coverage:'checking published floor coverage',
@@ -621,11 +626,15 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const pos=({x,y})=>`(${Number(x.toFixed(2))}, ${Number(y.toFixed(2))})`;
     const [a,b]=trial.endpoints;
     const spans=trial.span_count==null?'Crossed floor unavailable':`${trial.span_count} interior floor span(s)`;
-    const pieces=trial.piece_count==null?'piece count unavailable':`${trial.piece_count} piece(s) from the checked component`;
+    const component=trial.failed_component?`from checked component ${trial.failed_component} of ${trial.checked_components}`:
+      trial.checked_components>1?`across ${trial.checked_components} checked components`:'from the checked component';
+    const pieces=trial.piece_count==null?'piece count unavailable':`${trial.piece_count} piece(s) ${component}`;
     const prior=trial.piece_count==null&&trial.published_piece_count!=null?
       ` (published stroke produced ${trial.published_piece_count})`:'';
     const step=STROKE_STEPS[trial.error_step];
-    return `${trial.stage==='rounded'?'Rounded':'Published'} stroke: A ${pos(a)} → B ${pos(b)} (map pixels). `+
+    const stage=trial.stage==='rounded'?'rounded':'published';
+    const caption=trial.joined?`Joined ${stage}`:stage[0].toUpperCase()+stage.slice(1);
+    return `${caption} stroke: A ${pos(a)} → B ${pos(b)} (map pixels). `+
       `${spans}, ${pieces}${prior}. `+
       (trial.reason?(FIRST_EDIT_CHECKS[trial.reason]||trial.reason):'Connected-floor geometry passed.')+
       (step?` Step: ${step}.`:'')+
@@ -696,11 +705,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       details.append(entries);row.append(details);segments.append(row);
     }
     const kept=candidate?.detached_kept||0,unresolved=candidate?.detached_unresolved||0;
-    const detached=kept+unresolved;
+    const detached=kept+unresolved, joined=candidate?.trace?.checked_components||0;
     this.q('native-first').textContent=candidate?
       `${candidate.kind==='split'?'Divide':'Merge'} robot segment(s) ${candidate.segments.join(' + ')}. `+
-      (candidate.completed.length?`${detached?'Projected exact Spaces':'Would complete'}: ${candidate.completed.join(', ')}. `:'')+
-      (detached?`The divider was checked on one connected piece (${candidate.checked_percent}% of the segment). `+
+      (candidate.completed.length?`${detached||joined>1?'Projected exact Spaces':'Would complete'}: ${candidate.completed.join(', ')}. `:'')+
+      (joined>1?`One stroke across ${joined} connected floor components; two projected Space groups. `:'')+
+      (detached?`The checked floor covers ${candidate.checked_percent}% of the segment. `+
         `${kept} detached piece(s) kept whole in the preview. `:'')+
       (unresolved?`${unresolved} detached piece(s) have unresolved native ownership. Connected-floor preview only; no exact whole-Space match is claimed. `:
         kept?'Detached piece ownership is modeled from the published layout and would need robot-map read-back. ':'')+

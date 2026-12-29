@@ -1,50 +1,95 @@
 """Test finite strokes from published native-map transitions; no device operations."""
-from collections import defaultdict
 from itertools import combinations
-from math import ceil, floor
+from math import ceil, floor, hypot
 
 import numpy as np
-from shapely import contains_xy, intersection, intersects_xy, union_all
+from shapely import contains_xy, intersection, intersects_xy, set_precision, union_all
 from shapely.errors import ShapelyError
-from shapely.geometry import LineString
+from shapely.geometry import LineString, MultiLineString
 from shapely.ops import linemerge, split
 
-from .native_boundary_plan import MAX_GRID_PER_CUT, _axis, _lines, _preview_lines, _same
+from .native_boundary_plan import MAX_GRID_PER_CUT, MAX_TRIALS, _axis, _lines, _preview_lines, _same
 from .space_plan import GRID, to_robot
 
 
-def finite_strokes(owners):
-    """Try real seam spans before joining aligned spans across an obstacle gap."""
-    spans_by_axis = defaultdict(list)
-    singles = set()
+# Only for proposing a stroke from nearly collinear clipped spans. No
+# tolerance here is used to verify floor coverage or to accept a boundary.
+_JOIN_DISCOVERY_TOL = 0.025
+_MAX_JOINED_COMPONENTS = 16
+
+
+def finite_strokes(owners, *, bridges_only=False):
+    """Join aligned spans of the same published divider, not unrelated walls."""
+    singles, bridges = set(), set()
+
+    def order(pair):
+        return -hypot(pair[0][0]-pair[1][0], pair[0][1]-pair[1][1]), pair
+
     for a, b in combinations(owners.values(), 2):
         spans = list(_lines(intersection(a.boundary, b.boundary, grid_size=GRID)))
         if not spans:
             continue
         shared = linemerge(spans) if len(spans) > 1 else spans[0]
-        for span in _lines(shared):
-            axis = _axis(span)
-            if axis is None:
-                continue  # Don't replace a bent published seam with its chord.
-            (x, y), dx, dy = axis
-            key = (round(dx, 9), round(dy, 9), round(dx*y-dy*x, 6))
-            ends = tuple(sorted([span.coords[0], span.coords[-1]]))
-            singles.add(ends)
-            spans_by_axis[key].append(ends)
-    bridges = set()
-    for spans in spans_by_axis.values():
-        if len(set(spans)) > 1:
-            coords = [p for pair in spans for p in pair]
-            # Projection onto the longest span orders near-vertical lines too.
-            a, b = max(spans, key=lambda pair: LineString(pair).length)
-            dx, dy = b[0] - a[0], b[1] - a[1]
-            coords.sort(key=lambda p: (p[0]-a[0])*dx + (p[1]-a[1])*dy)
-            pair = tuple(sorted([coords[0], coords[-1]]))
-            if pair not in singles:
-                bridges.add(pair)
-    for group in (singles, bridges):
-        for ends in sorted(group, key=lambda pair: (-LineString(pair).length, pair)):
-            yield LineString(ends)
+        straight = {tuple(sorted([line.coords[0], line.coords[-1]])) for line in _lines(shared) if _axis(line)}
+        singles.update(straight)
+        pending = sorted(straight, key=order)[:MAX_TRIALS]
+        # Use the longest available span as the directional reference. Do not
+        # derive a slope from rounded or clipped one-cell spans individually.
+        while len(pending) > 1:
+            (x, y), (ex, ey) = pending[0]
+            length = hypot(ex-x, ey-y)
+            dx, dy = (ex-x)/length, (ey-y)/length
+            aligned, other = [], []
+            for span in pending:
+                group = aligned if all(abs(dx*(py-y)-dy*(px-x)) <= _JOIN_DISCOVERY_TOL
+                                       for px, py in span) else other
+                group.append(span)
+            if len(aligned) > 1:
+                coords = sorted((p for pair in aligned for p in pair), key=lambda p: (p[0]-x)*dx+(p[1]-y)*dy)
+                bridges.add(tuple(sorted((coords[0], coords[-1]))))
+            pending = other
+    # A bridge is a separate trial, never a replacement of the published shape.
+    if not bridges_only:
+        for ends in sorted(singles, key=order):
+            yield LineString(ends), False
+    for ends in sorted(bridges-singles, key=order):
+        yield LineString(ends), True
+
+
+def _same_floor(a, b):
+    """Prove equality on the existing geometry grid, without pairwise clipping."""
+    try:
+        if a.equals(b):
+            return True
+    except ShapelyError:
+        pass
+    try:
+        return _same(a, b)
+    except ShapelyError:
+        # Independent precision reduction, followed by exact topology. If
+        # neither method is able to verify, the caller leaves the trial blocked.
+        return set_precision(a, GRID).equals(set_precision(b, GRID))
+
+
+def _union(parts):
+    if len(parts) == 1:
+        return parts[0]
+    try:
+        return union_all(parts, grid_size=GRID)
+    except ShapelyError:
+        return union_all([set_precision(p, GRID) for p in parts], grid_size=0)
+
+
+def _published_groups(pieces, owners):
+    """Seed groups with interior points. The caller proves full side equality."""
+    groups = [[], []]
+    for key, owner in owners.items():
+        point = owner.representative_point()
+        hits = [i for i, piece in enumerate(pieces) if piece.contains(point)]
+        if len(hits) != 1:
+            return None
+        groups[hits[0]].append(key)
+    return groups if all(groups) else None
 
 
 def _nudge(stroke):
@@ -93,12 +138,17 @@ def start_stroke_trace(stroke):
             'reason': None, 'cell': None}
 
 
+def _crossed_floor(core, stroke):
+    lines = list(_lines(stroke.intersection(core)))
+    return MultiLineString(lines).difference(core.boundary) if lines else MultiLineString()
+
+
 def _clip_crossings(core, stroke, trace):
     # Rendering is independent of the verdict. A failed clip must not hide the
     # endpoints, invalidate a verified cut, or be reported as zero crossings.
     trace.update(crossings=[], span_count=None, crossings_unavailable=False)
     try:
-        crossed = stroke.intersection(core).difference(core.boundary)
+        crossed = _crossed_floor(core, stroke)
         trace['crossings'] = _preview_lines(crossed)[:16]
         trace['span_count'] = sum(1 for _ in _lines(crossed))
     except ShapelyError:
@@ -121,17 +171,14 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
         trace['piece_count'] = len(desired)
         if len(desired) != 2:
             return reject('finite_piece_count')
-        groups = [[], []]
         operation = 'published_ownership'
-        for key, owner in owners.items():
-            hits = [i for i, piece in enumerate(desired) if _same(intersection(piece, owner, grid_size=GRID), owner)]
-            if len(hits) != 1:
-                return reject('crosses_area')
-            groups[hits[0]].append(key)
+        groups = _published_groups(desired, owners)
+        if groups is None:
+            return reject('crosses_area')
         operation = 'published_coverage'
-        if not all(groups) or any(not _same(piece, union_all([owners[k] for k in group], grid_size=GRID))
-                                  for piece, group in zip(desired, groups, strict=True)):
-            return reject('incomplete_target')
+        if any(not _same_floor(piece, _union([owners[k] for k in group]))
+               for piece, group in zip(desired, groups, strict=True)):
+            return reject('crosses_area')
         operation = 'round_endpoints'
         rounded = _rounded_stroke(stroke, frame)
         if rounded is None:
@@ -145,7 +192,7 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
         if len(actual) != 2:
             return reject('rounding_changes_cut')
         operation = 'rounded_comparison'
-        if not any(_same(desired[i], actual[0]) and _same(desired[1-i], actual[1]) for i in range(2)):
+        if not any(_same_floor(desired[i], actual[0]) and _same_floor(desired[1-i], actual[1]) for i in range(2)):
             return reject('rounding_moves_boundary')
         operation = 'floor_grid'
         reason, cell = _grid_check(core, desired, (stroke, rounded), frame, budget)
@@ -155,3 +202,63 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None):
         trace['error_step'] = operation
         return reject('geometry_check_failed')
     return (desired, groups, rounded), trace
+
+
+def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, trace, *, outside):
+    """Use one literal stroke for aligned spans on separate connected pieces.
+
+    Only the two intended Spaces may occupy crossed components. Each checked
+    component must independently reproduce both of its published sides. Other
+    components are returned untouched for the detached-ownership stage.
+    """
+    operation = 'joined_components'
+
+    def reject(reason):
+        trace['reason'] = reason
+        return None
+
+    try:
+        rounded = _rounded_stroke(stroke, frame)
+        checked = [i for i, core in enumerate(components) if _crossed_floor(core, stroke).length > GRID]
+        if len(checked) < 2:
+            return reject('joined_not_multiple_components')
+        touched = _union([components[i] for i in checked])
+        trace['checked_components'] = len(checked)
+        _clip_crossings(touched, stroke, trace)
+        if rounded is None:
+            return reject('invalid_coordinates')
+        if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
+            return reject('joined_crosses_outside_segment')
+        if len(checked) > _MAX_JOINED_COMPONENTS or len(checked) > budget['cuts']:
+            budget['limited'] = True
+            return reject('search_limit')
+        budget['cuts'] -= len(checked)
+        if checked != [i for i, core in enumerate(components) if _crossed_floor(core, rounded).length > GRID]:
+            return reject('joined_rounding_changes_components')
+        if any(set(owners[i]) != set(owner_keys) for i in checked):
+            return reject('joined_touches_other_floor')
+        sides = {key: [] for key in owner_keys}
+        for n, i in enumerate(checked, 1):
+            outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget)
+            if outcome is None:
+                trace.update({k: subtrace[k] for k in ('stage','endpoints','piece_count','reason','cell')})
+                for key in ('error_step','published_piece_count'):
+                    if key in subtrace:
+                        trace[key] = subtrace[key]
+                trace['failed_component'] = n
+                _clip_crossings(touched, rounded if trace['stage'] == 'rounded' else stroke, trace)
+                return None
+            pieces, groups, _ = outcome
+            for piece, (key,) in zip(pieces, groups, strict=True):
+                sides[key].append(piece)
+        operation = 'joined_coverage'
+        pieces = [_union(sides[key]) for key in owner_keys]
+        if not _same_floor(touched, _union(pieces)):
+            return reject('incomplete_target')
+        trace.update(stage='rounded', endpoints=[{'x': x, 'y': y} for x,y in rounded.coords],
+                     piece_count=2*len(checked), published_piece_count=2*len(checked))
+        _clip_crossings(touched, rounded, trace)
+        return pieces, [[key] for key in owner_keys], rounded, checked
+    except ShapelyError:
+        trace['error_step'] = operation
+        return reject('geometry_check_failed')

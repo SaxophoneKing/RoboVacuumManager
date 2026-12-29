@@ -12,12 +12,13 @@ from .native_boundary_plan import (
     MAX_GRID_CHECKS, MAX_MERGE_TRIALS, MAX_TRIALS,
     _preview_lines, _same,
 )
-from .native_finite_cut import assess_stroke, finite_strokes, start_stroke_trace
+from .native_finite_cut import _crossed_floor, _same_floor, assess_joined_stroke, assess_stroke, finite_strokes, start_stroke_trace
 from .room_coverage import _join, _polygons
 from .space_plan import GRID
 
 _MAX_SPLIT_COMPONENTS = 512
 _MAX_PREVIEWS_PER_SEGMENT = 6
+_MAX_JOINED_PREVIEWS = 3
 
 
 @dataclass
@@ -92,6 +93,25 @@ def first_edit_review(target, native, fp, names):
                      for core, carry in zip(connected_sides, kept, strict=True)]
         return projected, sum(map(len, kept)), reasons
 
+    def project_split(shape, pieces, groups, rounded, detached, checked_area, trace, rejected):
+        operation = 'detached_projection'
+        try:
+            projected, kept, reasons = account_for_detached(rounded, groups, pieces, detached)
+            unresolved = sum(reasons.values())
+            operation = 'projected_coverage'
+            if not unresolved and not _same_floor(shape, union_all(projected, grid_size=GRID)):
+                trace.update(reason='incomplete_target', error_step=operation)
+                rejected('incomplete_target')
+                return None
+            operation = 'whole_space_comparison'
+            completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
+                                               if len(side) == 1 and _same_floor(piece, target[side[0]])]
+        except ShapelyError:
+            trace.update(reason='geometry_check_failed', error_step=operation)
+            rejected('geometry_check_failed')
+            return None
+        return _Divide(rounded, groups, completed, checked_area, kept, unresolved, trace), reasons
+
     def find_split(shape, parts, rejected, traced=lambda _: None):
         if len(parts) < 2:
             rejected('no_boundary_inside')
@@ -103,6 +123,48 @@ def first_edit_review(target, native, fp, names):
             return None
         pieces_by_owner = [parts] if len(components) == 1 else [overlaps(piece) for piece in components]
         best, transitions, exhausted = None, False, False
+        outside = None
+        # Try a joined line across components only for the same pair of
+        # published Spaces. Each crossed component has to pass independently.
+        if len(components) > 1 and len(parts) == 2:
+            try:
+                bridges = list(finite_strokes(parts, bridges_only=True))
+            except ShapelyError:
+                bridges = []
+                rejected('seam_extraction_failed')
+            for bridge, _ in bridges:
+                if not budget['cuts']:
+                    budget['limited'] = True
+                    rejected('search_limit')
+                    exhausted = True
+                    break
+                budget['cuts'] -= 1
+                trace = start_stroke_trace(bridge)
+                trace['joined'] = True
+                try:
+                    if outside is None:
+                        outside = difference(fp.shape, shape, grid_size=GRID)
+                    result = assess_joined_stroke(components, pieces_by_owner, sorted(parts), bridge, fp.frame,
+                                                  budget, trace, outside=outside)
+                except ShapelyError:
+                    trace.update(reason='geometry_check_failed', error_step='joined_components')
+                    result = None
+                if trace['reason'] == 'joined_not_multiple_components':
+                    continue  # Local stroke search handles a bridge through one component.
+                traced(trace)
+                transitions = True
+                if result is None:
+                    rejected(trace['reason'], trace['cell'])
+                    continue
+                pieces, groups, rounded, checked = result
+                detached = [(piece, owners) for k, (piece, owners) in enumerate(zip(components, pieces_by_owner, strict=True))
+                            if k not in checked]
+                projected = project_split(shape, pieces, groups, rounded, detached,
+                                          sum(components[k].area for k in checked), trace, rejected)
+                if projected and (best is None or projected[0].rank > best[0].rank):
+                    best = projected
+                if projected and len(projected[0].completed) == 2:
+                    return projected[0]
         for i, (core, core_parts) in enumerate(zip(components, pieces_by_owner, strict=True)):
             if len(core_parts) < 2:
                 continue
@@ -119,7 +181,7 @@ def first_edit_review(target, native, fp, names):
             # cut. Never slice detached floor by extending the line past it.
             detached = [(piece, parts) for j, (piece, parts) in enumerate(
                 zip(components, pieces_by_owner, strict=True)) if i != j]
-            for stroke in strokes:
+            for stroke, joined in strokes:
                 if not budget['cuts']:
                     budget['limited'] = True
                     rejected('search_limit')
@@ -127,35 +189,30 @@ def first_edit_review(target, native, fp, names):
                     break
                 budget['cuts'] -= 1
                 trace = start_stroke_trace(stroke)
+                trace['joined'] = joined
                 traced(trace)
                 result, _ = assess_stroke(core, core_parts, stroke, fp.frame, budget, trace=trace)
                 if result is None:
                     rejected(trace['reason'], trace['cell'])
                     continue
                 pieces, groups, rounded = result
-                operation = 'detached_projection'
-                try:
-                    projected, kept, reasons = account_for_detached(rounded, groups, pieces, detached)
-                    unresolved = sum(reasons.values())
-                    operation = 'projected_coverage'
-                    if not unresolved and not _same(shape, union_all(projected, grid_size=GRID)):
-                        trace.update(reason='incomplete_target', error_step=operation)
-                        rejected('incomplete_target')
+                if joined:
+                    try:
+                        if outside is None:
+                            outside = difference(fp.shape, shape, grid_size=GRID)
+                        if any(_crossed_floor(outside, line).length > GRID for line in (stroke, rounded)):
+                            trace['reason'] = 'joined_crosses_outside_segment'
+                            rejected(trace['reason'])
+                            continue
+                    except ShapelyError:
+                        trace.update(reason='geometry_check_failed', error_step='joined_components')
+                        rejected(trace['reason'])
                         continue
-                    operation = 'whole_space_comparison'
-                    # A connected-floor-only preview is useful, but no Space is
-                    # claimed complete while any detached ownership is unresolved.
-                    completed = [] if unresolved else [side[0] for side, piece in zip(groups, projected, strict=True)
-                                                       if len(side) == 1 and _same(piece, target[side[0]])]
-                except ShapelyError:
-                    trace.update(reason='geometry_check_failed', error_step=operation)
-                    rejected('geometry_check_failed')
-                    continue
-                current = _Divide(rounded, groups, completed, core.area, kept, unresolved, trace)
-                if best is None or current.rank > best[0].rank:
-                    best = current, reasons
-                if len(completed) == 2:
-                    return current
+                projected = project_split(shape, pieces, groups, rounded, detached, core.area, trace, rejected)
+                if projected and (best is None or projected[0].rank > best[0].rank):
+                    best = projected
+                if projected and len(projected[0].completed) == 2:
+                    return projected[0]
             if exhausted:
                 break
         if not transitions:
@@ -172,7 +229,9 @@ def first_edit_review(target, native, fp, names):
     protected = {seg for seg, parts in owners.items()
                  if len(parts) == 1 and _same(native[seg], target[next(iter(parts))])}
     def retain_trace(seg, trace):
-        if len(attempts[seg]) < _MAX_PREVIEWS_PER_SEGMENT:
+        joined = bool(trace.get('joined'))
+        limit = _MAX_JOINED_PREVIEWS if joined else _MAX_PREVIEWS_PER_SEGMENT
+        if sum(bool(t.get('joined')) == joined for t in attempts[seg]) < limit:
             attempts[seg].append(trace)
 
     for seg, shape in native.items():

@@ -323,3 +323,15 @@ test('engine error still draws endpoints and labels unavailable counts without i
   assert.match(e.q('native-overlay-notice').textContent,/Endpoints only/);
   assert.equal(calls.length,0);
 });
+
+test('joined preview identifies floor components separately from the two modeled Spaces',()=>{
+  const {e}=draftEditor();
+  const trace={joined:true,checked_components:3,stage:'rounded',endpoints:[{x:1,y:2},{x:9,y:2}],
+    span_count:3,piece_count:6,reason:null};
+  const report={status:'blocked',first_edit:{segments:[],candidate:{kind:'split',segments:[3],
+    completed:['Kitchen','Dining'],groups:[['Kitchen'],['Dining']],trace,detached_kept:2,checked_percent:94}}};
+  e._renderFirstEdit(report);
+  assert.match(e._trialSummary(trace),/Joined rounded stroke.*6 piece\(s\) across 3 checked components/);
+  assert.match(e.q('native-first').textContent,/One stroke across 3 connected floor components; two projected Space groups/);
+  assert.match(e.q('native-first').textContent,/2 detached piece\(s\) kept whole/);
+});
