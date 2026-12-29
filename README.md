@@ -56,11 +56,13 @@ Tracing, retracing, and the separate published-layout editor are retired. The ed
 
 Back up Home Assistant before your first publish. In Preview only, check that your assigned Areas appear under **Spaces** after refreshing the card, and confirm the plan before attempting live cleaning. Exact native segments can be used when available; edited Areas still depend on the existing spill-free zone planner when they do not match the robot’s segments.
 
-## Native sync check (v0.3.7)
+## Native sync check
 
 Room Editor labels now run **Zone 1, Zone 2, …** in the saved draft order, including floor that was unlabeled at import. Merge closes the gap; Divide appends a new number. These are display labels only: saved region IDs, Roborock segment IDs, and Area links do not change when the numbering changes. Existing drafts need no migration or republish.
 
 With a published layout and the same active map, open **Room Editor → Check native sync**. This requests a fresh map and room-table read over the configured Home Assistant Roborock integration. No additional login or LocalRock app is required for the check. The report compares the published revision (not unsaved edits), lists exact native matches and observed names, and simulates splits and merges. A Space covering several whole segments is not a one-to-one naming match. Projected segment IDs in the simulation are placeholders, not robot IDs. If the map or footprint changed, the report will not use it to plan edits against the old layout.
+
+**First boundary edit (v0.3.8):** A separate search now looks for one useful split or merge on the current robot segment IDs, even when the full plan is blocked. It excludes already matched segments and requires an exact straight split or an adjacent merge that does not delete a published divider. It shows overlapping Spaces, floor-piece counts and any rejected checks by segment. The candidate edge can be shown on the map when the editor is displaying the unchanged published draft. This model does not choose firmware commands or assume future segment IDs.
 
 The check is read-only and works in Preview only. A geometric candidate is not evidence that the firmware accepts a write. Native boundary writes and server-side name/room-ID updates are not enabled by this build. No map, room, cleaning settings, or published Space assignments are modified by the check.
 
@@ -97,6 +99,6 @@ node --check custom_components/vacuum_manager/www/vacuum-manager-card.js
 node --check custom_components/vacuum_manager/www/vacuum-manager-rooms.js
 ```
 
-Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.3.7` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
+Commit both the source and generated files, then publish a GitHub Release tagged with the same version as `manifest.json` (`v0.3.8` for this release). This layout installs from the tagged source, with no separately attached installer ZIP. Use the public repository's release in Marketplace, not a personal or prototype archive. Keep updates user-initiated. On updates, follow any restart prompt, refresh the browser, and compare both build stamps. Test in preview before using live controls again. If you manually added an old Vacuum Manager JavaScript resource as a workaround, remove only that old resource so the bundled card can load; leave other resources, including Xiaomi, in place.
 
 This project is intended as a first test release; device and browser behavior must be validated on the target HA installation. Removed or renamed devices may require readding the Vacuum Manager entry if their upstream registry identity changes; normal entity ID renames keep the stored registry identity. No connection to the vacuum or GitHub is needed to build the bundle. Home Assistant Marketplace does need access to GitHub to install or check updates; the vacuum does not.

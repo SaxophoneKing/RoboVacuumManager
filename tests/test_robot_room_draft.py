@@ -363,6 +363,8 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
             {'area_name':'Kitchen', 'segments':[1], 'current_name':'Old room'},
             {'area_name':'Nursery', 'segments':[2], 'current_name':'Nursery'}])
         self.assertFalse(result['steps'])
+        self.assertIsNone(result['first_edit']['candidate'])
+        self.assertEqual([s['segment'] for s in result['first_edit']['segments'] if s['protected']], [1, 2])
         self.assertFalse(self.published.writes or self.private.writes)
 
     async def test_preflight_verifies_geometry_but_not_a_write_for_one_exact_merge(self):
@@ -371,6 +373,8 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.errors)
         result = self.results[-1]
         self.assertTrue(result['one_edit_candidate'])
+        self.assertEqual(result['first_edit']['candidate']['segments'], [1, 2])
+        self.assertEqual(result['first_edit']['candidate']['completed'], ['Kitchen'])
         self.assertEqual(result['steps'][0]['kind'], 'merge')
         self.assertEqual(result['area_matches'], [{'area_name':'Kitchen', 'segments':[1,2], 'current_name':None}])
         self.assertFalse(self.published.writes or self.private.writes)

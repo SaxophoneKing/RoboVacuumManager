@@ -216,7 +216,8 @@ test('native check sends a read-only request pinned to the published revision, n
     calls.push(msg);
     return {revision:7,robot_count:2,target_count:1,status:'planned',one_edit_candidate:true,
       area_matches:[{area_name:'Kitchen',segments:[1,2],current_name:null}],
-      steps:[{kind:'merge',inputs:['1','2'],outputs:['P1'],groups:[['Kitchen']]}],blockers:[]};
+      steps:[{kind:'merge',inputs:['1','2'],outputs:['P1'],groups:[['Kitchen']]}],blockers:[],
+      first_edit:{segments:[],candidate:{kind:'merge',segments:[1,2],groups:[['Kitchen']],completed:['Kitchen'],lines:[]}}};
   };
   await e._checkNative();
   assert.equal(calls.at(-1).action,'native_preflight');
@@ -224,9 +225,42 @@ test('native check sends a read-only request pinned to the published revision, n
   assert.equal('regions' in calls.at(-1),false);
   assert.equal(e.regions,working);
   assert.equal(e.dirty,true);
-  assert.match(e.q('native-summary').textContent,/single-edit candidate/);
+  assert.match(e.q('native-summary').textContent,/independently of the full simulation/);
+  assert.match(e.q('native-first').textContent,/Would complete: Kitchen/);
   assert.match(e.q('native-areas').children[0].textContent,/not a one-room naming match/);
   assert.match(e.q('native-steps').children[0].textContent,/Merge 1 \+ 2/);
   await e._loadRobot();
   assert.equal(e.q('native-report').hidden,true);
+});
+
+test('first-edit report explains protected segments and rejected cuts without issuing a command on map preview',async()=>{
+  const {e,calls}=draftEditor();
+  e._bindRobot();await e._loadRobot();await e._startRobotDraft();
+  e._data.published=true;e.dirty=false; // The loaded map is the unchanged published draft.
+  const original=e._hass.callWS;
+  e._hass.callWS=async msg=>{
+    if(msg.action!=='native_preflight')return original(msg);
+    calls.push(msg);
+    return {revision:7,robot_count:3,target_count:5,status:'blocked',area_matches:[],steps:[],blockers:[],
+      first_edit:{candidate:{kind:'split',segments:[4],completed:['Hall'],groups:[['Hall'],['Entry']],
+        lines:[[{x:2,y:0},{x:2,y:6}]]},segments:[
+        {segment:1,protected:true,components:1,overlaps:[{name:'Bedroom',segment_percent:100,space_percent:100}],checks:[]},
+        {segment:5,protected:false,components:1,overlaps:[{name:'Kitchen',segment_percent:75,space_percent:80}],
+          checks:[{reason:'grid_changed',count:2,cell:{row:2,column:3}}]},
+      ]}};
+  };
+  await e._checkNative();
+  assert.match(e.q('native-first').textContent,/Divide robot segment\(s\) 4/);
+  assert.match(e.q('native-first').textContent,/firmware acceptance is unverified/);
+  const rows=e.q('native-segments').children;
+  assert.match(rows[0].children[0].children[0].textContent,/Segment 1 — protected exact match/);
+  assert.match(rows[1].children[0].children[1].children[0].textContent,/75% of this floor, 80% of the published Space/);
+  assert.match(rows[1].children[0].children[1].children[1].textContent,/grid row 2, column 3.*2 occurrences/);
+  const before=calls.length;
+  e.q('native-show-line').onclick();
+  assert.ok(e.q('sketch').children.some(el=>el.attributes.stroke==='#ffcc40'));
+  assert.equal(calls.length,before);
+  e.dirty=true;e._render();
+  assert.equal(e.q('native-show-line').hidden,true);
+  assert.equal(e.q('sketch').children.some(el=>el.attributes.stroke==='#ffcc40'),false);
 });
