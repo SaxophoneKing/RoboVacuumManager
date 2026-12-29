@@ -1,7 +1,7 @@
 """Administrator room editor backed by the cached Roborock map and local storage."""
 from asyncio import Lock
 from base64 import b64encode
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 import logging
@@ -20,6 +20,7 @@ from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
+from .roborock_lan_probe import LanProbeResult, load_bindings, probe_lan_status
 from .robot_room_draft import (
     prepare_assigned as prepare_robot_assignments,
     prepare_save as prepare_robot_draft, preview as preview_robot_draft,
@@ -31,15 +32,18 @@ from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
 _DRAFT_KEY = f"{DOMAIN}.robot_room_draft"
+_LAN_RPC_KEY = f"{DOMAIN}.lan_rpc"
 _LOGGER = logging.getLogger(__name__)
 
 
 def setup_room_api(hass):
     hass.data[_KEY] = (Store(hass, 1, _KEY), Lock())
     hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
+    hass.data[_LAN_RPC_KEY] = Lock()
     # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
     websocket_api.async_register_command(hass, check_lan_session)
+    websocket_api.async_register_command(hass, test_lan_rpc)
 
 
 def _context(hass, connection):
@@ -509,6 +513,46 @@ async def check_lan_session(hass, connection, msg):
         # Do not reveal the underlying device/transport exception or address.
         pass
     connection.send_result(msg['id'], {'build_id': BUILD_ID, 'state': state})
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): f'{DOMAIN}/room_layout/lan_rpc',
+    vol.Required('build_id'): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def test_lan_rpc(hass, connection, msg):
+    """Manually run one read-only status probe on the configured vacuum."""
+    if msg.get('build_id') != BUILD_ID:
+        connection.send_error(msg['id'], 'build_mismatch',
+                              'Room editor and backend builds do not match. Reload Home Assistant.')
+        return
+    try:
+        _, selected, _ = _context(hass, connection)
+        coord = select_v1_coordinator(*_upstream(hass, selected))
+    except Exception as err:
+        _send_error(connection, msg, err)
+        return
+
+    lock = hass.data[_LAN_RPC_KEY]
+    if lock.locked():
+        result = LanProbeResult('busy')
+    else:
+        async with lock:
+            try:
+                bindings = await hass.async_add_executor_job(load_bindings)
+                # Re-resolve after executor work; do not send on a stale binding.
+                _, current, _ = _context(hass, connection)
+                if current != selected or select_v1_coordinator(*_upstream(hass, current)) is not coord:
+                    result = LanProbeResult('not_sent')
+                else:
+                    result = await probe_lan_status(coord.device, bindings)
+            except Exception as err:
+                _LOGGER.warning('LAN status probe failed (%s)', type(err).__name__)
+                connection.send_error(msg['id'], 'lan_probe_failed',
+                                      'The LAN probe could not return a result. No retry was attempted.')
+                return
+    connection.send_result(msg['id'], {'build_id': BUILD_ID, **asdict(result)})
 
 
 def _check_robot_publish(fp, saved, areas, floors):
