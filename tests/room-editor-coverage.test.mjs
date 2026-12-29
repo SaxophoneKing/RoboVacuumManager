@@ -187,3 +187,46 @@ test('new Area is a plan only; changing a boundary clears only affected assignme
   await e._startRobotDraft();assert.equal(e.newRooms.length,0);
   assert.ok(e.regions.every(r=>r.area_id===null));
 });
+
+test('display numbering ignores sparse internal IDs, includes unlabeled floor, and survives merge, undo and reload',async()=>{
+  const {e,seed}=draftEditor();
+  e._bindRobot();await e._loadRobot();
+  seed[0].id='robot-21';seed[1].id='zone-10';
+  seed.push({id:'robot-unlabeled',area_id:null,polygons:outline});
+  await e._startRobotDraft();
+  const titles=()=>e.q('robot-zones').children.map(b=>b.textContent);
+  assert.deepEqual(titles(),['Zone 1','Zone 2','Zone 3 (unlabeled at import)']);
+  await e._proposeRobot('merge',{other:'zone-10'});e._applyRobot();
+  assert.deepEqual(titles(),['Zone 1','Zone 2 (unlabeled at import)']);
+  assert.deepEqual(Array.from(e.regions,r=>r.id),['robot-21','robot-unlabeled']);
+  e.q('robot-undo').onclick();
+  assert.deepEqual(titles(),['Zone 1','Zone 2','Zone 3 (unlabeled at import)']);
+  await e._saveRobot();await e._loadRobot();await e._showAssignments();
+  assert.deepEqual(e.q('assign-list').children.map(row=>row.children[0].textContent),titles());
+  assert.deepEqual(e.q('regions').children.filter(el=>el.tag==='text').map(el=>el.textContent),['1','2','3']);
+  assert.deepEqual(Array.from(e.regions,r=>r.id),['robot-21','zone-10','robot-unlabeled']);
+});
+
+test('native check sends a read-only request pinned to the published revision, not the working draft',async()=>{
+  const {e,calls}=draftEditor();
+  await e._loadRobot();await e._startRobotDraft();
+  const original=e._hass.callWS, working=e.regions;
+  e._hass.callWS=async msg=>{
+    if(msg.action!=='native_preflight')return original(msg);
+    calls.push(msg);
+    return {revision:7,robot_count:2,target_count:1,status:'planned',one_edit_candidate:true,
+      area_matches:[{area_name:'Kitchen',segments:[1,2],current_name:null}],
+      steps:[{kind:'merge',inputs:['1','2'],outputs:['P1'],groups:[['Kitchen']]}],blockers:[]};
+  };
+  await e._checkNative();
+  assert.equal(calls.at(-1).action,'native_preflight');
+  assert.equal(calls.at(-1).published_revision,7);
+  assert.equal('regions' in calls.at(-1),false);
+  assert.equal(e.regions,working);
+  assert.equal(e.dirty,true);
+  assert.match(e.q('native-summary').textContent,/single-edit candidate/);
+  assert.match(e.q('native-areas').children[0].textContent,/not a one-room naming match/);
+  assert.match(e.q('native-steps').children[0].textContent,/Merge 1 \+ 2/);
+  await e._loadRobot();
+  assert.equal(e.q('native-report').hidden,true);
+});
