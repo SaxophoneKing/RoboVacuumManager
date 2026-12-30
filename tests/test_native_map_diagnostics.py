@@ -153,6 +153,40 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.published.writes or self.draft.writes)
         self.send.assert_not_awaited()
 
+    async def test_sequence_previews_published_and_draft_independently_on_the_same_fresh_read(self):
+        self.current = content(5, 1, bytes([31, 31, 55, 55, 55]))
+        self.current.map_data.rooms = {3: S(), 6: S()}
+        self.home.current_rooms = [S(segment_id=3), S(segment_id=6)]
+        before = await api._snapshot(self.hass, *self.binding)
+        signature = before['context']['signature']
+        # The published border needs a native correction, while the unassigned
+        # draft already aligns. Geometry can be compared despite footprint drift.
+        self.published.old = {'schema': 3, 'revision': 11, 'size': [20, 4], 'signature': signature,
+                              'footprint': 'older fingerprint', 'space_calibration': 'calibration',
+                              'native_sync': 'unconfirmed', api.TEST_KEY: {'status': 'accepted',
+                                  'readback': {'state': 'map_changed'}, 'published_revision': 9},
+                              'regions': [self.region('k', 'kitchen', 0, 12), self.region('d', 'dining', 12, 20)]}
+        self.draft.old = {'revision': 5, 'signature': signature, 'footprint': 'older fingerprint',
+                          'regions': [self.region('a', None, 0, 8), self.region('b', None, 8, 20)]}
+        stored = deepcopy((self.draft.old, self.published.old))
+        await self.read()
+        report, = self.results
+        refs = report['recovery']['references']
+        self.assertEqual((refs['published']['footprint'], refs['draft']['footprint']), ('differs', 'differs'))
+        published = refs['published']['sequence']
+        self.assertEqual((published['state'], refs['draft']['sequence']['state']), ('planned', 'matches'))
+        self.assertEqual([step['kind'] for step in published['steps']], ['divide', 'merge'])
+        self.assertEqual(published['steps'][0]['inputs'], ['N6'])
+        self.assertEqual(published['steps'][1]['primary'], 'N3')
+        self.assertTrue(report['divide_receipt']['unconfirmed'])
+        self.assertEqual(report['divide_receipt']['readback'], 'map_changed')
+        self.assertEqual((self.draft.old, self.published.old), stored)
+        self.assertFalse(self.published.writes or self.draft.writes)
+        self.send.assert_not_awaited()
+        await self.read()  # fixture returns the same content object on re-read
+        self.assertEqual(self.results[-1]['recovery']['references']['published']['sequence']['state'],
+                         'needs_fresh_map')
+
     async def test_changed_frame_skips_area_overlay_but_still_reports_native_ids(self):
         self.published.old = {'schema': 3, 'signature': 'another frame', 'regions': ['not decoded'], 'revision': 9}
         await self.read()

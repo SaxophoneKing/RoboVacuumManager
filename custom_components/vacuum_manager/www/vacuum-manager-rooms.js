@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.25 / build 2648e65275779f4d02b1
+// Vacuum Manager Room Editor 0.3.26 / build 9e260dc1c3bd2d4fe654
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '2648e65275779f4d02b1';
+const ROOM_BUILD = '9e260dc1c3bd2d4fe654';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -314,6 +314,21 @@ class VacuumManagerRoomEditor extends HTMLElement {
                   <p id="recovery-save-note" class="muted"></p>
                 </div>
                 <p id="recovery-save-status" role="status" aria-live="polite"></p>
+                <details id="recovery-sequence" hidden>
+                  <summary>Native Divide/Merge sequence (read-only)</summary>
+                  <p id="recovery-sequence-summary" role="status"></p>
+                  <p class="muted">Uses the saved reference at the time of this read, not unsaved edits.
+                    N identifies a current native segment; P identifies a preview fragment, not a future robot ID.
+                    No command, room name, Area binding, or stored receipt changes.</p>
+                  <ol id="recovery-sequence-steps"></ol>
+                  <h4 id="recovery-sequence-blocks-title" hidden>Unresolved geometry</h4>
+                  <ul id="recovery-sequence-blocks"></ul>
+                  <div id="recovery-sequence-options" class="tools" hidden>
+                    <label for="recovery-sequence-overlay">Show on map</label>
+                    <select id="recovery-sequence-overlay" aria-describedby="recovery-sequence-note"></select>
+                  </div>
+                  <p id="recovery-sequence-note" class="muted"></p>
+                </details>
                 <svg id="recovery-map" role="img" aria-label="Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot" viewBox="0 0 1 1">
                   <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
                 </svg>
@@ -406,7 +421,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
       else if(this._repairRoomOptions(part).includes(Number(value)))choices.set(gap,Number(value));
       this._renderRecovery();
     };
-    this.q('recovery-native').onchange=()=>this._renderRecovery();
+    this.q('recovery-native').onchange=()=>{
+      this.q('recovery-sequence-overlay').value='';this._renderRecovery();
+    };
+    this.q('recovery-sequence-overlay').onchange=()=>{
+      this.q('recovery-native').value='';this._renderRecovery();
+    };
+    this.q('recovery-sequence').ontoggle=()=>{
+      if(!this.q('recovery-sequence').open)this.q('recovery-sequence-overlay').value='';
+      this._renderRecovery();
+    };
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
     this.q('native-divide-test').onclick=()=>void this._testNativeDivide();
@@ -933,6 +957,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this._recoveryUrl)URL.revokeObjectURL(this._recoveryUrl);
     this._recoveryUrl=null;this._recovery=null;this._resetCoverageRepair();this._repairSaveExpired=false;
     this.q('recovery-save-status').textContent='';
+    this.q('recovery-sequence').open=false;
     this.q('recovery-preview').hidden=true;
     this.q('recovery-references').replaceChildren();
     this.q('recovery-layers').replaceChildren();
@@ -1133,14 +1158,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const roomName=room=>({area:room.name,pending:`${room.name} (pending new Area)`,
       missing:`${room.name} (Area no longer found)`,unassigned:'Unassigned'})[room.assignment];
     const span=Math.min(...size);
+    const overlay=this._renderNativeSequence(ref,roomName,proposed,resetNative);
     for(const [i,room] of ref.rooms.entries()){
       const color=COLORS[i%COLORS.length],item=document.createElement('li');
       const displayed=proposed?repair.rooms[i]:room;
       const gainsFloor=proposed&&!displayed.polygons.length&&repair.gaps.some((part,j)=>this._previewRepairOwner(part,j)===i);
-      item.textContent=roomName(room)+(proposed&&!displayed.polygons.length&&!gainsFloor?' — no floor in proposal':'');
+      const projected=overlay?.projected?.get(i+1);
+      if(overlay?.projected&&!projected)continue;
+      item.textContent=roomName(room)+(projected?` \u2014 projected ${projected.ref}`:'')+(proposed&&!displayed.polygons.length&&!gainsFloor?' — no floor in proposal':'');
       areas.append(item);
-      if(displayed.polygons.length)layers.append(this._path(displayed.polygons,color,'.18',false));
-      if(displayed.label)labels.push(this._mapLabel(displayed.label,String(i+1),span,.034));
+      if(displayed.polygons.length)layers.append(this._path(displayed.polygons,color,projected?'.46':'.18',false));
+      if(displayed.label)labels.push(this._mapLabel(displayed.label,String(overlay?.projected?overlay.number.get(i+1):i+1),span,.034));
     }
     if(proposed)this._renderCoverageRepair(ref,repair,layers,labels,span,roomName);
     for(const [part,color,opacity,dashed] of [[proposed?null:ref.outside,'#64748b','.20',true],
@@ -1151,8 +1179,87 @@ class VacuumManagerRoomEditor extends HTMLElement {
       layers.append(path);
     }
     if(outline?.length)layers.append(this._path(outline,'#00d5ee','0',false));
+    if(overlay?.blocker?.polygons.length)layers.append(this._path(overlay.blocker.polygons,'#ff8a33','.62',true));
+    if(overlay?.step)for(const line of overlay.step.lines){
+      layers.append(this._surfaceLine(line,'#202020',6,false),
+        this._surfaceLine(line,overlay.step.kind==='divide'?'#58e9ff':'#ffd464',3,false));
+    }
     layers.append(...labels);
     this._updateRepairSaveControls();
+  }
+  _renderNativeSequence(ref,roomName,repairActive,reset){
+    const plan=ref.sequence,box=this.q('recovery-sequence');
+    const select=this.q('recovery-sequence-overlay'),note=this.q('recovery-sequence-note');
+    box.hidden=!plan||repairActive;
+    if(box.hidden||reset)select.value='';
+    if(box.hidden)return null;
+    const states={needs_fresh_map:'Read a fresh native map before planning.',
+      unclassified_floor:'Unclassified floor prevents a sequence preview.',
+      map_index_unverified:'No verified V1 map index.',
+      target_coverage:'The saved target has gaps, overlaps or outside-floor geometry against this read.',
+      native_geometry_unverified:'Native segmentation could not be verified against the known floor.',
+      too_complex:'Geometry exceeds preview limits.',unavailable:'Could not build a sequence for this snapshot.',
+      matches:'The current native geometry already matches these rooms.',
+      planned:'The model can account for every target room.',
+      partial:'Partial preview: some rooms cannot be resolved by this planner.',
+      blocked:'No sequence found for this target with the supported operations.'};
+    const steps=plan.steps||[],blockers=plan.blockers||[],final=plan.final||[];
+    const divides=steps.filter(step=>step.kind==='divide').length;
+    const conditional=steps.some(step=>step.grid_only||step.detached_pieces||step.cut_piece_counts?.some(n=>n>1));
+    this.q('recovery-sequence-summary').textContent=(states[plan.state]||'Sequence preview unavailable.')+
+      (plan.target_count?` ${divides} divide(s), ${steps.length-divides} merge(s); ${final.length} of ${plan.target_count} target rooms resolved in the model.`:'')+
+      (conditional?' Conditional projection: see the geometry assumptions beside the proposed divides.':'')+
+      (plan.limited?' The bounded search reached a limit.':'')+' No robot operation was verified or sent.';
+    const room=n=>`${n}. ${roomName(ref.rooms[n-1])}`;
+    const list=(id,texts)=>this.q(id).replaceChildren(...texts.map(text=>{
+      const item=document.createElement('li');item.textContent=text;return item;
+    }));
+    const kind=step=>step.kind==='divide'?'Divide':'Merge';
+    list('recovery-sequence-steps',steps.map(step=>`${kind(step)} ${step.inputs.join(' + ')} \u2192 `+
+      step.outputs.map((out,i)=>`${out} (${step.outputs_rooms[i].map(room).join(' + ')})`).join(' / ')+
+      (step.primary?`; largest starting fragment ${step.primary}`:'')+
+      (step.endpoints_mm?`; endpoints ${step.endpoints_mm.map(p=>`(${p.join(', ')})`).join(' to ')} mm`:'')+
+      (step.grid_only?'; cell-centre match only, not an exact outline':'')+
+      (step.detached_pieces?`; ${step.detached_pieces} detached piece(s) placed by target geometry, not verified on the robot`:'')+
+      (step.cut_piece_counts?.some(n=>n>1)?`; assumes firmware groups ${step.cut_piece_counts.join(' + ')} cut pieces into two outputs`:'')+
+      (step.lines.length?'.':'. Map overlay exceeds preview limits.')));
+    this.q('recovery-sequence-blocks-title').hidden=!blockers.length;
+    const blockerName=item=>item.segment||'Unsegmented floor';
+    list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
+      `${item.rooms.map(room).join(' + ')||'no target room'}. `+item.checks.map(({reason,count,cell})=>
+        ({no_shared_edge_to_primary:'No shared edge connects this fragment to the largest fragment',
+          crosses_area:'The tested cut would cross a target room',
+          no_straight_transition:'No straight target transition was found in this segment',
+          rounding_moves_boundary:'Rounding moves the target boundary',
+          incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason)+
+          (count>1?` (${count} trials)`:'')+(cell?` (grid row ${cell.row}, column ${cell.column})`:'')).join('; ')+
+      (item.polygons.length?'.':'. Map overlay exceeds preview limits.')));
+    const selected=select.value||'';
+    const choices=[option('','Saved target outlines'),
+      ...(final.length?[option('final','Projected rooms (resolved only)')]:[]),
+      ...steps.flatMap((step,i)=>step.lines.length?[option(`s${i}`,`Step ${i+1}: ${kind(step)} ${step.inputs.join(' + ')}`)]:[]),
+      ...blockers.flatMap((item,i)=>item.polygons.length?[option(`b${i}`,`Unresolved: ${blockerName(item)}`)]:[])];
+    select.replaceChildren(...choices);
+    select.value=choices.some(choice=>choice.value===selected)?selected:'';
+    this.q('recovery-sequence-options').hidden=choices.length===1;
+    note.textContent='';
+    if(!box.open||!select.value)return null;
+    if(select.value==='final'){
+      note.textContent='Consecutive labels follow the target room order. Only rooms resolved in the model are shown; '+
+        'these are not robot room numbers or a read-back.';
+      this.q('recovery-map').setAttribute('aria-label','Projected resolved rooms with consecutive display labels');
+      return {projected:new Map(final.map(item=>[item.room,item])),number:new Map(final.map((item,i)=>[item.room,i+1]))};
+    }
+    if(select.value.startsWith('s')){
+      const step=steps[Number(select.value.slice(1))];
+      note.textContent=step.kind==='divide'?'Cyan: proposed finite divide stroke.':'Gold: shared edge to remove in the simulated merge.';
+      this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${kind(step).toLowerCase()} step ${Number(select.value.slice(1))+1}`);
+      return {step};
+    }
+    const blocker=blockers[Number(select.value.slice(1))];
+    note.textContent='Orange: the selected unresolved floor. The highlight is not an ownership assignment.';
+    this.q('recovery-map').setAttribute('aria-label','Target outlines and selected unresolved floor');
+    return {blocker};
   }
   _canCheckNative(){
     return this._robotReady()&&this._data?.published_revision>0&&!this.mode&&!this.pending&&!this.review;

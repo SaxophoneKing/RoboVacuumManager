@@ -5,6 +5,7 @@ from shapely import intersection, union_all
 from shapely.errors import GEOSException
 
 from .native_divide_test import BASELINE_KEY, TEST_KEY
+from .native_sequence_plan import sequence_preview
 from .room_coverage import _polygons
 from .room_operations import request_regions
 from .room_recovery import recovery_preview
@@ -96,7 +97,11 @@ def describe_native_map(snapshot, saved, published, room_names, table_ids, areas
             } for part in pieces[:8]] if len(pieces) > 1 else [],
         })
 
+    recovery = recovery_preview(snapshot, saved, published, checks, areas, native, targets, fresh=freshness == 'refreshed')
+    for reference in recovery['references'].values():
+        reference['sequence'] = sequence_preview(fp, index, native, reference, fresh=freshness == 'refreshed')
+
     return {'active_flag': snapshot['flag'], 'map_index': index, 'map_sequence': sequence,
             'frame': list(fp.frame), 'size': list(fp.size), 'scan_cells': fp.scan, 'unknown_cells': fp.unknown,
             'comparison': checks, 'overlap_status': overlaps, 'segments': rows, 'divide_receipt': _receipt(published),
-            'recovery': recovery_preview(snapshot, saved, published, checks, areas, native, targets, fresh=freshness == 'refreshed')}
+            'recovery': recovery}
