@@ -40,6 +40,10 @@ _MAX_LOOKAHEAD_GRID = 250_000
 _MAX_LOOKAHEAD_CHOICES = 4
 _MAX_ALTERNATIVES = 12
 _MAX_MARKS_PER_KIND = 12
+_MAX_CONDITIONAL_CASES = 3
+_MAX_CONDITIONAL_CUTS = 32
+_MAX_CONDITIONAL_GRID = 120_000
+_MAX_CONDITIONAL_FOLLOWUPS = 4
 
 
 def _intersect(a, b):
@@ -165,7 +169,7 @@ def _join_along(stroke, first, second):
     return LineString(sorted([point(min(values)), point(max(values))]))
 
 
-def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
+def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, detached_review=None):
     """Verify local cuts and a bounded set of alternatives on the full native input."""
     if not budget['cuts'] or len(fragment.parts) > _MAX_ROOMS_PER_DIVIDE:
         budget['limited'] = True
@@ -179,16 +183,23 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
     local = [lookup(part) for part in components] if len(components) > 1 else [fragment.parts]
     outside = difference(floor, shape, grid_size=GRID)
     focus_requests, joined_requests = set(), {}
+    review_row, review_inputs = None, None
 
     def reject(reason, component, component_owners, stroke=None, trace=None, **detail):
+        nonlocal review_row
         rejected[reason] += 1
         if trace and trace.get('cell'):
             cells.setdefault(reason, trace['cell'])
         evidence = alternatives if detail.get('alternative') else samples
         cap = min(2, MAX_SAMPLES_PER_BLOCKER//2) if evidence is alternatives else MAX_SAMPLES_PER_BLOCKER
-        if not first_only and len(evidence) < cap:
-            evidence.append({'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
-                            **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail})
+        is_review = detail.pop('review_candidate', False)
+        if not first_only and (is_review or len(evidence) < cap):
+            row = {'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
+                   **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail}
+            if is_review:
+                review_row = row
+            else:
+                evidence.append(row)
 
     def trials():
         local_left = _MAX_TRIALS_PER_FRAGMENT
@@ -302,6 +313,7 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
             continue
         carry = [{}, {}]
         grid_detached = []
+        unlinked = None
         for j, shape_part in enumerate(components):
             if j in checked:
                 continue
@@ -339,6 +351,15 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
                                                                      if key != owner), 3)})
                         keys = {owner: shape_part}
             if len(possible) != 1:
+                if (kind == 'focus' and detached_review is not None and review_row is None
+                        and unlinked is None and covered and len(keys) == 1 and centres
+                        and centres['total'] and not centres['ambiguous']):
+                    owner = next(iter(keys))
+                    if owner not in groups[0]+groups[1] and centres['counts'][owner] == centres['total']:
+                        # No stroke crossed this component. Keep the whole separate
+                        # shape and its saved owner, without choosing a native side.
+                        unlinked = (None, shape_part, keys, [group.copy() for group in groups], j+1, centres)
+                        continue
                 if kind == 'local' and covered and centres and not centres['ambiguous']:
                     largest = largest_overlap(keys)
                     assigned = set(groups[0] + groups[1])
@@ -347,8 +368,8 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
                         focus_requests.add((j, largest))
                     if len(keys) == 2 and set(keys) == set(owners) and all(centres['counts'].values()):
                         joined_requests.setdefault((i, j), []).append(stroke)
-                fail('detached_owner_unresolved',
-                       detached=(None, shape_part, keys, groups, j+1, centres))
+                fail('additional_detached_uncertainty' if unlinked is not None else 'detached_owner_unresolved',
+                     detached=(None, shape_part, keys, groups, j+1, centres))
                 break
             side = carry[possible[0]]
             for key, part in keys.items():
@@ -356,6 +377,33 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
         else:
             if remainder is not None:
                 groups[remainder] = sorted(set(groups[remainder]).union(carry[remainder]))
+            if unlinked is not None:
+                island = unlinked[1]
+                owner = next(iter(unlinked[2]))
+                owners_by_side = []
+                for side, group in enumerate(groups):
+                    mapping = {k: _union(geoms) for k, geoms in carry[side].items()}
+                    for k in group:
+                        if k in checked_owners:
+                            mapping[k] = _union([checked_owners[k], *carry[side].get(k, [])])
+                    owners_by_side.append(mapping)
+                actual = [_union([piece, *(p for parts in carried.values() for p in parts)])
+                          for piece, carried in zip(pieces, carry, strict=True)]
+
+                def preserves_floor(whole):
+                    together = _union(whole)
+                    return (_covers_core_once(together, whole)
+                            and _covers_core_once(shape, [together, island]))
+
+                if (set(groups[0]).intersection(groups[1])
+                        or set(groups[0]+groups[1]+[owner]) != set(fragment.parts)
+                        or not preserves_floor(actual)
+                        or not preserves_floor([_union(parts.values()) for parts in owners_by_side])):
+                    fail('incomplete_target')
+                    continue
+                review_inputs = (owners_by_side, island, owner, trace.get('verification') == 'grid')
+                fail('detached_owner_unresolved', detached=unlinked, review_candidate=True)
+                continue
             if set(groups[0]).intersection(groups[1]) or set(groups[0] + groups[1]) != set(fragment.parts):
                 fail('crosses_area')
                 continue
@@ -387,11 +435,65 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
             old = candidates.get(key)
             if old is None or result.priority < old.priority:
                 candidates[key] = result
-    samples = samples[:MAX_SAMPLES_PER_BLOCKER-len(alternatives)] + alternatives
+    if not candidates and review_row is not None and MAX_SAMPLES_PER_BLOCKER:
+        if detached_review['remaining'] > 0:
+            detached_review['remaining'] -= 1
+            review_row['conditional_detached'] = _review_detached_outputs(*review_inputs, lookup, floor, frame)
+        else:
+            review_row['conditional_detached'] = {'outcomes': [], 'scope_limit': True}
+        # Prefer this evidence over generic rejects if the display cap is reached.
+        alternatives = alternatives[:MAX_SAMPLES_PER_BLOCKER-1]
+        samples = [review_row] + samples[:MAX_SAMPLES_PER_BLOCKER-1-len(alternatives)] + alternatives
+    else:
+        samples = samples[:MAX_SAMPLES_PER_BLOCKER-len(alternatives)] + alternatives
     checks = [{'reason': reason, 'count': n, **({'cell': cells[reason]} if reason in cells else {})}
               for reason, n in rejected.most_common()]
     return (sorted(candidates.values(), key=lambda trial: trial.priority),
             checks or [{'reason': 'no_divider_within_component', 'count': 1}], samples)
+
+
+def _review_detached_outputs(parts, island, owner, grid_only, lookup, floor, frame):
+    """Try both whole-piece placements in isolated, bounded divide-only models."""
+    outcomes = []
+    for assigned in range(2):
+        budget = {'cuts': _MAX_CONDITIONAL_CUTS, 'grid': _MAX_CONDITIONAL_GRID,
+                  'cell_grid': _MAX_CONDITIONAL_GRID, 'limited': False}
+        children = [mapping.copy() for mapping in parts]
+        mapping = children[assigned]
+        # The same saved room can also have floor in either of the base
+        # outputs. Add this patch to its geometry; do not replace other floor.
+        mapping[owner] = _union([mapping[owner], island]) if owner in mapping else island
+        mixed = [_Fragment(_union(p.values()), p) for p in children if len(p) > 1]
+        failure = {}
+
+        def search(work, depth):
+            if not work:
+                return []
+            fragment, *pending = work
+            if depth == 0:
+                budget['limited'] = True
+                return None
+            # Do not recurse into hypothetical placements inside a hypothetical
+            # branch, or repurpose a detached island via cell-only reassignment.
+            options, reasons, _ = _attempt_split(fragment, lookup, floor, frame, budget)
+            for trial in options:
+                if trial.grid_detached:
+                    continue
+                path = search([child for child in trial.children if len(child.parts) > 1] + pending, depth-1)
+                if path is not None:
+                    return [{'outputs_rooms': [[k+1 for k in group] for group in trial.groups],
+                             'endpoints_mm': _robot_endpoints_mm(trial.line, frame), 'grid_only': trial.grid_only}, *path]
+            if not failure:
+                failure.update(blocked_rooms=sorted(k+1 for k in fragment.parts),
+                               reason=(('detached_grid_outline_mismatch' if options else reasons[0]['reason'])
+                                       if reasons else 'no_divider_within_component'))
+            return None
+
+        path = search(mixed, _MAX_CONDITIONAL_FOLLOWUPS)
+        outcomes.append({'output': assigned+1, 'with_rooms': sorted(k+1 for k in parts[assigned]),
+                         'state': 'path_found' if path is not None else 'limited' if budget['limited'] else 'no_path_found',
+                         'divides': path if path is not None else [], **(failure if path is None else {})})
+    return {'outcomes': outcomes, 'grid_only': grid_only}
 
 
 def _choose_divide(candidates, lookup, floor, frame, left):
@@ -456,6 +558,7 @@ def simulate_sequence(fp, native, targets):
     steps, blockers = [], []
     overlay_left = _MAX_OVERLAY_POINTS
     inspection_budget = {'samples': MAX_SAMPLES, 'points': MAX_POINTS}
+    detached_review = {'remaining': _MAX_CONDITIONAL_CASES}
 
     def block(ref, shape, areas, checks):
         nonlocal overlay_left
@@ -484,7 +587,8 @@ def simulate_sequence(fp, native, targets):
                 budget['limited'] = True
                 block(ref, fragment.shape, fragment.parts, [{'reason': 'search_limit', 'count': 1}])
                 continue
-            options, reasons, samples = _attempt_split(fragment, lookup, fp.shape, fp.frame, budget)
+            options, reasons, samples = _attempt_split(fragment, lookup, fp.shape, fp.frame, budget,
+                                                       detached_review=detached_review)
             if options:
                 pending_divides[ref] = _choose_divide(options, lookup, fp.shape, fp.frame, lookahead)
                 continue

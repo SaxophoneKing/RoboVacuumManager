@@ -65,6 +65,8 @@ def rejection_samples(samples, total, budget):
         for key in ('alternative', 'focus_room', 'target_component'):
             if sample.get(key) is not None:
                 row[key] = sample[key]
+        if 'conditional_detached' in sample:
+            row['conditional_detached'] = sample['conditional_detached']
         if 'stroke' in sample:
             trace = sample['trace']
             row.update(stroke=_preview_lines(sample['stroke'])[0], stage=trace['stage'])
