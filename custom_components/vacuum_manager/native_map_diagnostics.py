@@ -49,7 +49,7 @@ def _receipt(published):
     }
 
 
-def describe_native_map(snapshot, saved, published, room_names, table_ids, areas, floors):
+def describe_native_map(snapshot, saved, published, room_names, table_ids, areas, floors, freshness):
     fp, context = snapshot['footprint'], snapshot['context']
     data = snapshot['content'].map_data
     index = data.additional_parameters.get('map_index')
@@ -99,4 +99,4 @@ def describe_native_map(snapshot, saved, published, room_names, table_ids, areas
     return {'active_flag': snapshot['flag'], 'map_index': index, 'map_sequence': sequence,
             'frame': list(fp.frame), 'size': list(fp.size), 'scan_cells': fp.scan, 'unknown_cells': fp.unknown,
             'comparison': checks, 'overlap_status': overlaps, 'segments': rows, 'divide_receipt': _receipt(published),
-            'recovery': recovery_preview(fp, saved, published, checks, areas, native, targets)}
+            'recovery': recovery_preview(fp, saved, published, checks, areas, native, targets, fresh=freshness == 'refreshed')}

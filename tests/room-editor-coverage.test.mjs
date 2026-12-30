@@ -682,3 +682,92 @@ test('recovery refuses a mismatched diagnostic image independently of the receip
   assert.match(e.q('native-diag-divide-evidence').textContent,/Original published revision: 8.*No saved pre-Divide geometry.*Refreshed native geometry.*published layout 9/);
   assert.equal(e.q('native-diag-report').hidden,false);
 });
+
+function repairFixture(build){
+  const data=recoveryFixture(build), ref=data.recovery.references.published;
+  const shape=(x0,x1)=>[[[{x:x0,y:0},{x:x1,y:0},{x:x1,y:6},{x:x0,y:6}]]];
+  const parts=[[0,2,[0],12],[4,6,[0,1],12],[10,11,[],6]];
+  ref.repair={state:'ready',rooms:[{polygons:shape(2,4),label:{x:3,y:3}},
+    {polygons:shape(6,10),label:{x:8,y:3}},{polygons:[],label:null}],
+    gaps:parts.map(([x0,x1,rooms,px2])=>({polygons:shape(x0,x1),label:{x:(x0+x1)/2,y:3},rooms,px2}))};
+  ref.gaps={px2:30,polygons:parts.flatMap(([x0,x1])=>shape(x0,x1))};
+  ref.rooms.push({...ref.rooms[1],name:'Hall'});
+  return data;
+}
+
+test('published repair preview trims outlines, exposes gap choices and leaves editor state untouched',async()=>{
+  const {e,calls}=draftEditor();
+  e._bindRobot();e.dirty=true;
+  const source=e._source, editable=e.regions, data=e._data;
+  const report=repairFixture(e.testBuild), unchanged=JSON.stringify(report);
+  e._hass.callWS=async msg=>{calls.push(msg);return report;};
+  await e.q('native-diag-read').onclick();
+  const toggle=e.q('recovery-repair-toggle'),gap=e.q('recovery-gap'),owner=e.q('recovery-gap-room');
+  const coverage=()=>e.q('recovery-coverage').textContent;
+  const paths=()=>e.q('recovery-layers').children.filter(n=>n.tag==='path');
+  const strokes=color=>paths().filter(n=>n.attributes.stroke===color).length;
+  assert.match(coverage(),/30 px² uncovered/);
+  assert.equal(toggle.hidden,false);
+  assert.equal(strokes('#64748b'),1);
+  toggle.onclick();
+  assert.equal(toggle.attributes['aria-pressed'],'true');
+  assert.equal(e.q('recovery-native').hidden,true);
+  assert.match(coverage(),/18 px² uncovered.*2 px² covered by multiple outlines.*0 px² outside known floor/);
+  assert.equal(strokes('#64748b'),0);
+  assert.equal(strokes('#ffdc3d'),2);
+  assert.equal(strokes('#1ac68e'),1);
+  assert.equal(strokes('#f53131'),1);
+  assert.deepEqual(e.q('recovery-areas').children.map(n=>n.textContent),['Kitchen','Dining','Hall — no floor in proposal']);
+  assert.equal(gap.value,'1');
+  assert.deepEqual(owner.children.map(n=>n.label),['Leave unresolved','1. Kitchen','2. Dining']);
+  owner.value='2';owner.onchange(); // An unrelated room cannot be applied.
+  assert.match(coverage(),/18 px² uncovered/);
+  owner.value='1';owner.onchange();
+  assert.match(coverage(),/6 px² uncovered.*2 gap patch\(es\) filled; 1 unresolved/);
+  assert.equal(strokes('#1ac68e'),2);
+  assert.ok(e.q('recovery-layers').children.some(n=>n.textContent==='Gap 2 → 2'));
+  gap.value='0';gap.onchange();
+  assert.equal(owner.hidden,true);
+  assert.match(e.q('recovery-gap-detail').textContent,/proposed for 1\. Kitchen/);
+  gap.value='2';gap.onchange();
+  assert.equal(owner.hidden,true);
+  assert.match(e.q('recovery-gap-detail').textContent,/shares no edge/);
+  gap.value='1';gap.onchange();
+  assert.equal(owner.value,'1');
+  owner.value='';owner.onchange();
+  assert.match(coverage(),/18 px² uncovered/);
+  owner.value='0';owner.onchange();
+  toggle.onclick();
+  assert.match(coverage(),/30 px² uncovered/);
+  assert.equal(e.q('recovery-native').hidden,false);
+  toggle.onclick();
+  assert.match(coverage(),/6 px² uncovered/);
+  const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
+  assert.equal(toggle.hidden,true);
+  ref.value='published';ref.onchange();toggle.onclick();
+  assert.match(coverage(),/18 px² uncovered/);
+  owner.value='1';owner.onchange();
+  await e.q('native-diag-read').onclick();
+  assert.match(coverage(),/30 px² uncovered/);
+  toggle.onclick();
+  assert.match(coverage(),/18 px² uncovered/);
+  assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+  assert.equal(JSON.stringify(report),unchanged);
+  assert.equal(e._data,data);assert.equal(e._source,source);assert.equal(e.regions,editable);assert.equal(e.dirty,true);
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(msg=>msg.type.endsWith('/native_map_diagnostics')));
+});
+
+test('a cached diagnostic keeps the original preview but explains why repair is unavailable',async()=>{
+  const {e}=draftEditor();
+  e._bindRobot();
+  const report=repairFixture(e.testBuild);
+  report.freshness='cached';
+  report.recovery.references.published.repair={state:'needs_fresh_map'};
+  e._hass.callWS=async()=>report;
+  await e.q('native-diag-read').onclick();
+  assert.equal(e.q('recovery-preview').hidden,false);
+  assert.equal(e.q('recovery-repair-toggle').hidden,true);
+  assert.match(e.q('recovery-repair-note').textContent,/needs a fresh diagnostic map read/);
+  assert.equal(e.q('recovery-repair-review').hidden,true);
+});
