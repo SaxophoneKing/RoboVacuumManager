@@ -14,6 +14,7 @@ from .native_boundary_plan import MAX_STEPS, _preview_lines
 from .native_finite_cut import (
     _covers_core_once, _crossed_floor, _robot_endpoints_mm, _same_floor, assess_stroke, finite_strokes,
 )
+from .native_sequence_diagnostics import MAX_POINTS, MAX_SAMPLES, MAX_SAMPLES_PER_BLOCKER, rejection_samples
 from .room_coverage import _join, _polygons
 from .room_layout import MAX_VERTICES, shape_of, shape_rings
 from .space_plan import GRID
@@ -47,55 +48,67 @@ def _attempt_split(fragment, lookup, floor, frame, budget):
     """Split one connected component; account for any untouched pieces explicitly."""
     if not budget['cuts'] or len(fragment.parts) > _MAX_ROOMS_PER_DIVIDE:
         budget['limited'] = True
-        return None, [{'reason': 'search_limit', 'count': 1}]
-    rejected, samples = Counter(), {}
+        return None, [{'reason': 'search_limit', 'count': 1}], []
+    rejected, cells, samples = Counter(), {}, []
     shape = fragment.shape
     components = sorted(_polygons(shape), key=lambda s: (-s.area, s.bounds))
     if len(components) > _MAX_COMPONENTS:
         budget['limited'] = True
-        return None, [{'reason': 'component_search_limit', 'count': 1}]
+        return None, [{'reason': 'component_search_limit', 'count': 1}], []
     local = [lookup(part) for part in components] if len(components) > 1 else [fragment.parts]
     outside = difference(floor, shape, grid_size=GRID)
+
+    def reject(reason, component, component_owners, stroke=None, trace=None, **detail):
+        rejected[reason] += 1
+        if trace and trace.get('cell'):
+            cells.setdefault(reason, trace['cell'])
+        if len(samples) < MAX_SAMPLES_PER_BLOCKER:
+            samples.append({'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
+                            **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail})
+
     for i, (core, owners) in enumerate(zip(components, local, strict=True)):
         if len(owners) < 2:
             continue
         strokes = list(finite_strokes(owners))
         if not strokes:
-            rejected['no_straight_transition'] += 1
+            reject('no_straight_transition', i+1, owners, component_shape=core)
         for stroke, _ in strokes:
             if budget['cuts'] == 0:
                 budget['limited'] = True
                 rejected['search_limit'] += 1
                 break
             budget['cuts'] -= 1
-            outcome, trace = assess_stroke(core, owners, stroke, frame, budget, allow_grid_preview=True)
+            detail = {} if len(samples) < MAX_SAMPLES_PER_BLOCKER else None
+            outcome, trace = assess_stroke(core, owners, stroke, frame, budget, allow_grid_preview=True,
+                                           rejected_sides=detail)
             if outcome is None:
-                code = trace['reason']
-                rejected[code] += 1
-                if trace.get('cell'):
-                    samples.setdefault(code, trace['cell'])
+                reject(trace['reason'], i+1, owners, stroke, trace, side_detail=detail, owners=owners)
                 continue
             pieces, groups, rounded = outcome
             lines = (stroke, rounded)
-            if any(_crossed_floor(outside, line).length > GRID for line in lines):
-                rejected['stroke_crosses_outside_segment'] += 1
+            crossing = next((line for line in lines if _crossed_floor(outside, line).length > GRID), None)
+            if crossing is not None:
+                reject('stroke_crosses_outside_segment', i+1, owners, stroke, trace, crossing=(outside, crossing))
                 continue
             carry = [[], []]
             for j, shape_part in enumerate(components):
                 if j == i:
                     continue
-                if any(_crossed_floor(shape_part, line).length > GRID for line in lines):
-                    rejected['stroke_touches_detached'] += 1
-                    break
                 keys = local[j]
+                crossing = next((line for line in lines if _crossed_floor(shape_part, line).length > GRID), None)
+                if crossing is not None:
+                    reject('stroke_touches_detached', i+1, owners, stroke, trace, crossing=(shape_part, crossing),
+                           detached=('stroke_crosses_piece', shape_part, keys, groups, j+1))
+                    break
                 side = [k for k, group in enumerate(groups) if len(keys) == 1 and set(keys) <= set(group)]
                 if len(side) != 1 or not _same_floor(shape_part, _union(keys.values())):
-                    rejected['detached_owner_unresolved'] += 1
+                    reject('detached_owner_unresolved', i+1, owners, stroke, trace,
+                           detached=(None, shape_part, keys, groups, j+1))
                     break
                 carry[side[0]].append(shape_part)
             else:
                 if set(groups[0]).intersection(groups[1]) or set(groups[0] + groups[1]) != set(fragment.parts):
-                    rejected['crosses_area'] += 1
+                    reject('crosses_area', i+1, owners, stroke, trace)
                     continue
                 # Use the exact target subpart for chaining. If the rounded
                 # cut only matches at cell centres, label this a conditional
@@ -103,14 +116,15 @@ def _attempt_split(fragment, lookup, floor, frame, budget):
                 projected = [_union(fragment.parts[k] for k in group) for group in groups]
                 if not _covers_core_once(shape, projected) or not _covers_core_once(
                         shape, [_union([piece, *islands]) for piece, islands in zip(pieces, carry, strict=True)]):
-                    rejected['incomplete_target'] += 1
+                    reject('incomplete_target', i+1, owners, stroke, trace)
                     continue
                 return (projected, groups, rounded, trace.get('verification') == 'grid',
-                        len(components)-1, trace['side_piece_counts']), []
+                        len(components)-1, trace['side_piece_counts']), [], []
         if not budget['cuts']:
             break
-    return None, [{'reason': reason, 'count': n, **({'cell': samples[reason]} if reason in samples else {})}
-                  for reason, n in rejected.most_common()] or [{'reason': 'no_divider_within_component', 'count': 1}]
+    checks = [{'reason': reason, 'count': n, **({'cell': cells[reason]} if reason in cells else {})}
+              for reason, n in rejected.most_common()]
+    return None, checks or [{'reason': 'no_divider_within_component', 'count': 1}], samples
 
 
 def simulate_sequence(fp, native, targets):
@@ -138,6 +152,7 @@ def simulate_sequence(fp, native, targets):
     work = deque(working)
     steps, blockers = [], []
     overlay_left = _MAX_OVERLAY_POINTS
+    inspection_budget = {'samples': MAX_SAMPLES, 'points': MAX_POINTS}
 
     def block(ref, shape, areas, checks):
         nonlocal overlay_left
@@ -162,13 +177,18 @@ def simulate_sequence(fp, native, targets):
         fragment = working[ref]
         if len(fragment.parts) < 2:
             continue
+        samples = []
         if len(steps) >= MAX_STEPS:
             budget['limited'] = True
             outcome, reasons = None, [{'reason': 'search_limit', 'count': 1}]
         else:
-            outcome, reasons = _attempt_split(fragment, lookup, fp.shape, fp.frame, budget)
+            outcome, reasons, samples = _attempt_split(fragment, lookup, fp.shape, fp.frame, budget)
         if outcome is None:
             block(ref, fragment.shape, fragment.parts, reasons)
+            total = sum(r['count'] for r in reasons if r['reason'] not in
+                        ('search_limit', 'component_search_limit', 'no_divider_within_component'))
+            if total:
+                blockers[-1]['rejections'] = rejection_samples(samples, total, inspection_budget)
             continue
         pieces, groups, line, grid, detached, counts = outcome
         n = len(steps)+1

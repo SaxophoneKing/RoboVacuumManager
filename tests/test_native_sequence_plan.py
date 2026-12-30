@@ -1,5 +1,6 @@
 """Read-only divide-first planning on synthetic V1 geometry (no HA or robot)."""
 from importlib import import_module
+import json
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import patch
@@ -79,6 +80,10 @@ class NativeSequencePlanTests(unittest.TestCase):
         self.assertEqual([step['outputs_rooms'] for step in report['steps']], [[[3]]])
         self.assertEqual(report['blockers'][0]['rooms'], [1,2])
         self.assertEqual(report['blockers'][0]['checks'][0]['reason'], 'no_straight_transition')
+        sample, = report['blockers'][0]['rejections']['samples']
+        self.assertEqual(sample['rooms'], [1, 2])
+        self.assertNotIn('stroke', sample)
+        self.assertTrue(layout.shape_of({'polygons': sample['component_polygons']}, (160, 160))[0].equals(core))
 
     def test_unsegmented_floor_is_not_made_into_a_fragment_or_mapped(self):
         a, b = box(0, 0, 24, 8), box(0, 12, 24, 24)
@@ -116,6 +121,86 @@ class NativeSequencePlanTests(unittest.TestCase):
         report = run([a,b,c], {6:a.union(b).union(c)})
         self.assertEqual(report['state'], 'blocked', report)
         self.assertEqual(report['blockers'][0]['checks'][0]['reason'], 'detached_owner_unresolved')
+        trial, = report['blockers'][0]['rejections']['samples']
+        self.assertEqual(trial['detached']['status'], 'target_absent_from_outputs')
+        self.assertEqual(trial['detached']['rooms'], [{'room': 3, 'px2': 32}])
+        self.assertTrue(layout.shape_of({'polygons': trial['detached']['polygons']}, (160, 160))[0].equals(c))
+        self.assertCountEqual(trial['detached']['outputs_rooms'], [[1], [2]])
+
+    def test_detached_piece_mixed_target_rooms_is_not_reported_as_a_missing_output(self):
+        a, b = box(0,0,8,8), box(8,0,16,8)
+        c, d = box(0,12,4,16), box(4,12,8,16)
+        report = run([a,b,c,d], {5: unary_union([a,b,c,d])})
+        self.assertEqual(report['state'], 'blocked')
+        self.assertFalse(report['steps'])
+        rows = report['blockers'][0]['rejections']['samples']
+        self.assertEqual(len(rows), 2)
+        trial = rows[0]
+        self.assertEqual(trial['stroke'], [{'x': 8, 'y': 0}, {'x': 8, 'y': 8}])
+        self.assertEqual(trial['detached']['status'], 'mixed_target_rooms')
+        self.assertEqual(trial['detached']['rooms'], [{'room': 3, 'px2': 16}, {'room': 4, 'px2': 16}])
+        self.assertEqual(trial['detached']['px2'], 32)
+
+    def test_detached_report_shows_a_changed_rounded_stroke(self):
+        targets = [box(0,0,8.016,8), box(8.016,0,24,8), box(0,12,8,16)]
+        report = run(targets, {6: unary_union(targets)})
+        trial, = report['blockers'][0]['rejections']['samples']
+        self.assertEqual(trial['stage'], 'rounded')
+        self.assertAlmostEqual(trial['stroke'][0]['x'], 8.016)
+        self.assertAlmostEqual(trial['rounded'][0]['x'], 8)
+
+    def test_rejected_trials_map_wrong_floor_and_crossings_beyond_segment(self):
+        core = unary_union([box(0,0,32,8), box(0,8,8,24), box(24,8,32,24)])
+        a = core.intersection(box(0,0,32,16))
+        b, c = core.difference(a), box(12,12,20,20)
+        report = run([a,b,c], {5:core, 6:c})
+        rows = report['blockers'][0]['rejections']['samples']
+        self.assertEqual([row['reason'] for row in rows], ['crosses_area']*2+['stroke_crosses_outside_segment'])
+        for row in rows[:2]:
+            self.assertEqual(row['stage'], 'published')
+            self.assertEqual(row['ownership']['status'], 'wrong_side')
+            patch_row, = row['ownership']['patches']
+            self.assertEqual((patch_row['room'], patch_row['px2']), (2, 64))
+            self.assertTrue(patch_row['polygons'])
+        crossing, = rows[-1]['crossings']
+        self.assertEqual(crossing, [{'x':12,'y':16}, {'x':20,'y':16}])
+        self.assertEqual(json.loads(json.dumps(report))['state'], 'blocked')
+        # When the same bridging stroke hits a disconnected part of N5, mark
+        # it as a detached crossing, not another native segment's floor.
+        trial = run([a,b,c], {5:core.union(c)})['blockers'][0]['rejections']['samples'][-1]
+        self.assertEqual(trial['reason'], 'stroke_touches_detached')
+        self.assertEqual(trial['detached']['status'], 'stroke_crosses_piece')
+        self.assertEqual(trial['crossings'], [crossing])
+
+    def test_rejected_multi_room_stroke_exposes_straddling_floor_without_an_owner_guess(self):
+        core = unary_union([box(0,0,32,8), box(0,8,8,24), box(24,8,32,24)])
+        base = core.intersection(box(0,0,32,16))
+        c = box(24,0,32,8)
+        other = box(12,12,20,20)
+        report = run([base.difference(c), core.difference(base), c, other], {5:core, 6:other})
+        diagnostic = report['blockers'][0]['rejections']['samples'][0]['ownership']
+        self.assertEqual(diagnostic['status'], 'split_rooms')
+        self.assertEqual([(p['room'], p['side'], p['px2']) for p in diagnostic['patches']], [(2,1,64),(2,2,64)])
+        self.assertTrue(all(p['polygons'] for p in diagnostic['patches']))
+
+    def test_diagnostic_bounds_do_not_spend_search_budget_or_change_decisions(self):
+        targets = [box(0,0,8,8), box(8,0,16,8), box(0,12,4,16), box(4,12,8,16)]
+        native = {5: unary_union(targets)}
+        full = run(targets, native)
+        with patch.object(planner, 'MAX_SAMPLES_PER_BLOCKER', 1), patch.object(planner, 'MAX_POINTS', 0):
+            limited = run(targets, native)
+        self.assertEqual(limited['blockers'][0]['rejections']['omitted'], 1)
+        trial, = limited['blockers'][0]['rejections']['samples']
+        self.assertTrue(trial['stroke'])
+        self.assertTrue(trial['geometry_omitted'])
+        self.assertEqual(trial['detached']['polygons'], [])
+        with patch.object(planner, 'MAX_SAMPLES', 0):
+            capped = run(targets, native)
+        self.assertEqual(capped['blockers'][0]['rejections'], {'samples': [], 'omitted': 2})
+        for report in (full, limited, capped):
+            report['blockers'][0].pop('rejections')
+        self.assertEqual(limited, full)
+        self.assertEqual(capped, full)
 
     def test_blocked_calculation_never_uses_cached_or_incomplete_target(self):
         a = box(0, 0, 8, 8)

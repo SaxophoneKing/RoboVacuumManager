@@ -901,3 +901,54 @@ test('read-only sequence shows divides, merge primary and blockers, and numbers 
   assert.match(e.q('recovery-sequence-summary').textContent,/target has gaps, overlaps or outside-floor geometry/);
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
+
+test('sequence rejection review draws evidence and never invokes another request or edits rooms',async()=>{
+  const {e,calls}=draftEditor();e._bindRobot();
+  const working=e.regions,report=recoveryFixture(e.testBuild),refs=report.recovery.references;
+  const segment={segment:'N5',px2:32,rooms:[1,2],polygons:outline};
+  const stroke=[{x:4,y:0},{x:4,y:8}],rounded=[{x:4.1,y:0},{x:4.1,y:8}];
+  const sample={component:1,rooms:[1,2],stage:'rounded',stroke,rounded};
+  const detached={number:2,px2:8,polygons:clipped,outputs_rooms:[[1],[2]]};
+  refs.published.sequence={state:'blocked',target_count:3,steps:[],final:[],blockers:[
+    {...segment,checks:[{reason:'crosses_area',count:1},{reason:'detached_owner_unresolved',count:4}],rejections:{omitted:2,samples:[
+      {...sample,reason:'crosses_area',ownership:{status:'split_rooms',patches:[
+        {room:1,side:1,px2:2,polygons:clipped},{room:1,side:2,px2:3,polygons:clipped}]}},
+      {...sample,reason:'detached_owner_unresolved',detached:{...detached,status:'target_absent_from_outputs',rooms:[{room:3,px2:8}]}},
+      {...sample,reason:'detached_owner_unresolved',geometry_omitted:true,detached:{...detached,status:'mixed_target_rooms',
+        polygons:[],rooms:[{room:1,px2:3},{room:2,px2:5}]}},
+    ]}},
+    {...segment,segment:'N6',checks:[{reason:'no_straight_transition',count:1}],rejections:{omitted:0,samples:[
+      {reason:'no_straight_transition',component:2,rooms:[1,2],component_polygons:clipped},
+    ]}},
+  ]};
+  refs.published.rooms.push({...refs.published.rooms[0],name:'Hallway'});
+  refs.draft.sequence={state:'target_coverage'};
+  e._hass.callWS=async msg=>{calls.push(msg);return report;};
+  await e.q('native-diag-read').onclick();
+  const details=e.q('recovery-sequence'),select=e.q('recovery-sequence-overlay'),note=e.q('recovery-sequence-note');
+  const layers=e.q('recovery-layers');
+  details.open=true;details.ontoggle();
+  assert.match(e.q('recovery-sequence-blocks').children[0].textContent,/2 rejected check\(s\) omitted/);
+  assert.match(select.children.find(o=>o.value==='r0').label,/N5.*Rejected cut.*component 1/);
+  assert.match(select.children.find(o=>o.value==='r3').label,/N6.*No cut.*component 2/);
+  select.value='r0';select.onchange();
+  assert.match(note.textContent,/White dashes.*Cyan.*same target room on opposite sides.*Kitchen: 2 px².*Kitchen: 3 px²/);
+  assert.ok(layers.children.some(n=>n.attributes.stroke==='#fff'&&n.attributes['stroke-dasharray']==='6 4'));
+  assert.ok(layers.children.some(n=>n.attributes.stroke==='#67e8f9'));
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#e879f9'));
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#a78bfa'));
+  select.value='r1';select.onchange();
+  assert.match(note.textContent,/First blocking detached piece.*entirely in one.*absent from both.*Hallway \(8 px²\).*Kitchen \/ 2\. Dining/);
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#fbbf24'&&n.attributes['stroke-dasharray']==='7 4'));
+  select.value='r2';select.onchange();
+  assert.match(note.textContent,/overlaps multiple saved target rooms.*Some geometry exceeds overlay limits/);
+  assert.equal(layers.children.some(n=>n.attributes.fill==='#fbbf24'),false);
+  select.value='r3';select.onchange();
+  assert.match(note.textContent,/No stroke was generated.*orange outlines the floor.*nothing was sent/);
+  assert.equal(layers.children.some(n=>n.tag==='polyline'),false);
+  const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
+  assert.equal(select.value,'');
+  assert.equal(note.textContent,'');
+  assert.equal(e.regions,working);
+  assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
+});

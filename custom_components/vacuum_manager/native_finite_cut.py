@@ -235,7 +235,8 @@ def _grid_reference(core, desired, owners, groups, stroke, frame, budget):
     return None, None, best[1] if best else {'status':'unavailable', 'reason':'grid_alignment'}
 
 
-def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False, allow_grid_preview=False):
+def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False,
+                  allow_grid_preview=False, rejected_sides=None):
     """Assess an exact divide or an explicitly enabled read-only grid preview."""
     if trace is None:
         trace = start_stroke_trace(stroke)
@@ -280,6 +281,8 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
             groups, reference, check = _grid_reference(core, desired, owners, groups, stroke, frame, budget)
             trace['published_grid_comparison'] = check
             if groups is None:
+                if rejected_sides is not None:
+                    rejected_sides.update(sides=desired, groups=None)
                 return reject('crosses_area')
         trace.update(published_groups=groups, published_side_piece_counts=published_counts)
         operation = 'round_endpoints'
@@ -312,6 +315,8 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
             trace['grid_comparison'] = compare_rounding(core, reference, actual, (stroke, rounded), frame,
                                                         budget, fixed_order=require_sides)
             if not (allow_grid_preview and trace['grid_comparison']['status'] == 'equivalent'):
+                if rejected_sides is not None:
+                    rejected_sides.update(sides=actual, groups=groups)
                 return reject('rounding_moves_boundary')
             operation = 'published_grid'
             published_grid = trace.get('published_grid_comparison')
@@ -319,6 +324,8 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
                 published_grid = compare_rounding(core, reference, desired, (stroke,), frame, budget, fixed_order=True)
                 trace['published_grid_comparison'] = published_grid
             if published_grid['status'] != 'equivalent':
+                if rejected_sides is not None:
+                    rejected_sides.update(sides=actual, groups=groups)
                 return reject('rounding_moves_boundary')
             operation = 'rounded_coverage'
             if not _covers_core_once(core, actual):
