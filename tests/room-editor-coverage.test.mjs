@@ -526,12 +526,22 @@ test('the one-time Divide test requires valid LAN evidence and explicit confirma
   assert.equal(e.q('native-divide-test').disabled,true);
 });
 
+test('a split observed on common floor is not a verified Divide',()=>{
+  const {e}=draftEditor();
+  e._divideTest={state:'complete',status:'accepted',request_id:3,readback:{state:'split_observed',
+    segments:[3,6],comparison_scope:'common_floor',footprint:'differs',boundary:'changed'}};
+  e._renderDivideTest();
+  const text=e.q('native-divide-result').textContent;
+  assert.match(text,/terminal OK.*two segments observed \(3 and 6\) on shared floor; footprint changed; boundary differs.*Still unconfirmed/);
+  assert.doesNotMatch(text,/intended split verified/);
+});
+
 const diagnosticFixture = build_id => ({build_id, freshness:'refreshed', active_flag:0, map_index:1,
   map_sequence:8, frame:[30,100,5,1,4], size:[20,4], scan_cells:0, unknown_cells:0,
   comparison:{draft_revision:3,published_revision:9,draft_frame:'match',draft_footprint:'differs',
     published_frame:'match',published_footprint:'differs',published_binding_calibration:'match',published_size:[20,4]},
   divide_receipt:{state:'complete',status:'accepted',segment:3,send_attempts:1,retry_ack_seen:true,
-    readback:'map_changed',unconfirmed:true},overlap_status:'compared',
+    readback:'map_changed',unconfirmed:true,published_revision:8,baseline_recorded:false},overlap_status:'compared',
   segments:[{id:4,name:'Dining',map_room:true,table_entry:true,area_px2:48,component_count:2,
     published_overlaps:[{area_name:'Dining',px2:32},{area_name:'Kitchen',px2:16}],
     small_pieces:[{bounds:[0,0,4,4],area_px2:16,published_overlaps:[{area_name:'Kitchen',px2:16}]}]}]});
@@ -559,6 +569,7 @@ test('diagnostics click has adjacent progress and needs neither a usable editor 
   assert.match(e.q('native-diag-comparison').children[0].textContent,/Saved draft 3: .*footprint differs/);
   assert.match(e.q('native-diag-segments').children[0].children[0].children[0].textContent,/published overlap: Kitchen: 16 px²/);
   assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+  assert.match(e.q('native-diag-divide-evidence').textContent,/Original published revision: 8.*No saved pre-Divide geometry.*Refreshed native geometry.*published layout 9/);
   assert.equal(e._nativeReport,undefined);
 });
 
@@ -571,6 +582,7 @@ test('diagnostics shows cached fallback, build error and browser timeout without
   e._hass.callWS=async()=>({...data,freshness:'cached',warning:'No refresh was requested.'});
   await e._readNativeDiagnostics();
   assert.match(e.q('native-diag-status').textContent,/Cached result only. No refresh was requested/);
+  assert.match(e.q('native-diag-divide-evidence').textContent,/Cached native geometry/);
   e._hass.callWS=async()=>({...data,build_id:'older'});
   await e._readNativeDiagnostics();
   assert.match(e.q('native-diag-status').textContent,/builds do not match/);
@@ -612,7 +624,8 @@ function recoveryFixture(build){
   return {...diagnosticFixture(build),size:[12,10],recovery:{image:'QQ==',unresolved_cells:0,
     references:{published:{...ref,revision:9,rooms:[room('Kitchen'),room('Dining')]},
       draft:{...ref,revision:2,rooms:[room('Hall','pending'),room(null,'unassigned'),room('deleted_id','missing')]}},
-    native_intersections:{state:'ready',choices:[{...mask(16,clipped),segment:6,area_name:'Kitchen'}]}}};
+    native_intersections:{state:'ready',outlines:{6:outline},
+      choices:[{...mask(16,clipped),segment:6,area_name:'Kitchen',larger_overlap_area:'Dining'}]}}};
 }
 
 test('recovery preview switches saved references and highlights exact native intersections without editing',async()=>{
@@ -628,9 +641,13 @@ test('recovery preview switches saved references and highlights exact native int
   assert.equal(e.q('recovery-map').attributes.viewBox,'0 0 12 10');
   assert.equal(e.q('map').image,undefined);
   assert.deepEqual(e.q('recovery-areas').children.map(li=>li.textContent),['Kitchen','Dining']);
-  const selector=e.q('recovery-native');selector.value='0';selector.onchange();
+  const selector=e.q('recovery-native');
+  assert.match(selector.children[1].label,/Segment 6 .* Kitchen .* mostly overlaps Dining/);
+  selector.value='0';selector.onchange();
   assert.match(e.q('recovery-native-detail').textContent,/segment 6 ∩ published Kitchen.*not verified native ownership/);
   assert.ok(e.q('recovery-layers').children.some(child=>child.attributes.fill==='#bd55f5'));
+  assert.ok(e.q('recovery-layers').children.some(child=>child.attributes.stroke==='#00d5ee'));
+  assert.match(e.q('recovery-native-detail').textContent,/Cyan: current native segment outline.*mostly overlaps Dining but extends into Kitchen/);
   const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
   assert.equal(selector.hidden,true);
   assert.equal(e.q('recovery-layers').children.some(child=>child.attributes.fill==='#bd55f5'),false);
@@ -662,5 +679,6 @@ test('recovery refuses a mismatched diagnostic image independently of the receip
   assert.equal(e.q('recovery-preview').hidden,true);
   assert.match(e.q('recovery-status').textContent,/image does not match the diagnostic map dimensions/);
   assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+  assert.match(e.q('native-diag-divide-evidence').textContent,/Original published revision: 8.*No saved pre-Divide geometry.*Refreshed native geometry.*published layout 9/);
   assert.equal(e.q('native-diag-report').hidden,false);
 });

@@ -120,6 +120,34 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator.update_map.assert_not_awaited()
         self.send.assert_not_awaited()
 
+    async def test_main_piece_crossing_uses_current_layout_not_historical_receipt(self):
+        self.current = content(5, 1, bytes([31, 31, 55, 55, 55]))
+        self.current.map_data.rooms = {3: S(), 6: S()}
+        self.home.current_rooms = [S(segment_id=3, raw_name='Kitchen'), S(segment_id=6, raw_name='Dining')]
+        fp = await api._snapshot(self.hass, *self.binding)
+        self.published.old = {'schema': 3, 'revision': 10, 'size': [20, 4],
+                              'signature': fp['context']['signature'], 'footprint': fp['footprint'].identity,
+                              'space_calibration': 'calibration', 'native_sync': 'unconfirmed',
+                              api.TEST_KEY: {'state': 'complete', 'status': 'accepted', 'segment': 3,
+                                             'published_revision': 9, 'readback': {'state': 'map_changed'}},
+                              'regions': [self.region('k', 'kitchen', 0, 10), self.region('d', 'dining', 10, 20)]}
+        stored = deepcopy(self.published.old)
+        await self.read()
+        report, = self.results
+        receipt = report['divide_receipt']
+        self.assertEqual((receipt['published_revision'], receipt['readback'], receipt['baseline_recorded']),
+                         (9, 'map_changed', False))
+        self.assertEqual(report['comparison']['published_revision'], 10)
+        overlay = report['recovery']['native_intersections']
+        crossing = overlay['choices'][0]
+        self.assertEqual((crossing['segment'], crossing['area_name'], crossing['larger_overlap_area'], crossing['px2']),
+                         (6, 'Kitchen', 'Dining', 8))
+        self.assertTrue(shape_of({'polygons': overlay['outlines']['6']}, [20, 4])[0].equals(box(8, 0, 20, 4)))
+        self.assertTrue(shape_of({'polygons': crossing['polygons']}, [20, 4])[0].equals(box(8, 0, 10, 4)))
+        self.assertEqual(self.published.old, stored)
+        self.assertFalse(self.published.writes or self.draft.writes)
+        self.send.assert_not_awaited()
+
     async def test_changed_frame_skips_area_overlay_but_still_reports_native_ids(self):
         self.published.old = {'schema': 3, 'signature': 'another frame', 'regions': ['not decoded'], 'revision': 9}
         await self.read()

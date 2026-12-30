@@ -1,5 +1,6 @@
 """Offline native-workspace geometry, source guards and storage isolation."""
 from asyncio import Lock
+from base64 import b64decode
 from copy import deepcopy
 from dataclasses import replace
 from importlib import import_module
@@ -8,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from shapely import union_all
+from shapely import from_wkb, union_all
 from shapely.geometry import LineString, box
 
 from test_room_publish_api import Store, api
@@ -456,6 +457,10 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dry['segment'], 3)
             self.assertEqual(self.published.old['native_sync'], 'unconfirmed')
             self.assertEqual(self.published.old[api.TEST_KEY]['state'], 'pending')
+            local = self.published.old[api.BASELINE_KEY]
+            self.assertEqual((local['map_index'], local['map_flag'], local['target_segment']), (111, 1, 3))
+            self.assertTrue(from_wkb(b64decode(local['native_wkb']['3'])).equals(self.fp.shape))
+            self.assertEqual(len(local['expected_wkb']), 2)
             async def readback(*_):
                 self.snapshot.return_value = {**before_snap, 'content': self.content}
             self.refresh.side_effect = readback
@@ -467,7 +472,11 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         receipt = self.results[-1]
         self.assertEqual((receipt['status'], receipt['retry_ack_seen'], receipt['send_attempts']), ('unknown', True, 1))
         self.assertEqual(receipt['readback'], {'state': 'verified', 'segments': [1, 2], 'cells_compared': 8})
-        self.assertEqual({k: v for k, v in self.published.old.items() if k != api.TEST_KEY}, before)
+        self.assertNotIn(api.BASELINE_KEY, receipt)
+        self.assertIn(api.BASELINE_KEY, self.published.old)
+        self.assertEqual({k: v for k, v in self.published.old.items() if k not in (api.TEST_KEY, api.BASELINE_KEY)}, before)
+        await self.command('get')
+        self.assertNotIn(api.BASELINE_KEY, self.results[-1])
         self.assertFalse(self.private.writes)
         # A new lock (as on restart) does not reset the durable receipt.
         self.hass.data[api._LAN_RPC_KEY] = Lock()
@@ -515,8 +524,20 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         self.send.side_effect = send
         await self.command('native_divide_test', **msg)
         self.assertFalse(self.errors)
-        self.assertEqual(self.results[-1]['readback'], {'state': 'unexpected'})
+        self.assertEqual(self.results[-1]['readback'], {'state': 'split_observed', 'segments': [1, 2],
+            'boundary': 'changed', 'cells_compared': 8, 'cells_changed': 2,
+            'comparison_scope': 'full_target', 'footprint': 'matches'})
         self.assertEqual(self.published.old['native_sync'], 'unconfirmed')
+
+    async def test_geometry_journal_limit_does_not_dispatch_or_modify_layout(self):
+        msg = await self._prepare_divide_test()
+        original = deepcopy(self.published.old)
+        with patch.dict(api.journal_baseline.__globals__, {'_MAX_BASELINE_BYTES': 10}):
+            await self.command('native_divide_test', **msg)
+        self.assertIn('geometry exceeds the journal limit', self.errors[-1])
+        self.send.assert_not_awaited()
+        self.assertEqual(self.published.old, original)
+        self.assertFalse(self.published.writes)
 
     async def test_actual_non_dispatch_restores_prior_layout_without_charging_attempt(self):
         from vm_adapter_test.native_split_exchange import SplitExchangeResult

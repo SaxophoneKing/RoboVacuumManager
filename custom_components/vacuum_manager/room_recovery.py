@@ -80,19 +80,38 @@ def _reference(saved, fp, areas, *, frame_verified, footprint):
         return {**meta, 'state': 'unavailable'}
 
 
-def _native_intersections(native, targets):
-    """Highlight intersections on request in the UI; never infer owners."""
-    used, rows = 0, []
+def _native_intersections(native, targets, *, highlight_crossings):
+    """Compare current outlines against Areas, without inferring native owners."""
+    used, rows, outlines = 0, [], {}
+    outline_points = 0
     for segment, shape in sorted(native.items()):
+        segment_rows = []
+        major = None
         for area_name, target in targets:
             common = _intersection(shape, target)
             if common.is_empty:
                 continue
             used += _points(common)
-            if used > MAX_VERTICES or len(rows) >= 256:
+            if used > MAX_VERTICES or len(rows) + len(segment_rows) >= 256:
                 return {'state': 'too_complex', 'choices': []}
-            rows.append({'segment': segment, 'area_name': area_name, **_mask(common)})
-    return {'state': 'ready' if rows else 'no_intersections', 'choices': rows}
+            record = {'segment': segment, 'area_name': area_name, **_mask(common)}
+            segment_rows.append(record)
+            if highlight_crossings and common.area > shape.area / 2:
+                # Strict majority, and skip the hint if inconsistent saved
+                # outlines give more than one Area a majority.
+                major = record if major is None else False
+        if not segment_rows:
+            continue
+        for record in segment_rows:
+            if major and record is not major:
+                record['larger_overlap_area'] = major['area_name']
+        rows.extend(segment_rows)
+        points = _points(shape)
+        if outline_points + points <= MAX_VERTICES:
+            outlines[str(segment)] = shape_rings(shape)
+            outline_points += points
+    rows.sort(key=lambda row: ('larger_overlap_area' not in row, row['segment'], -row['px2']))
+    return {'state': 'ready' if rows else 'no_intersections', 'choices': rows, 'outlines': outlines}
 
 
 def recovery_preview(fp, saved, published, checks, areas, native, targets):
@@ -111,7 +130,8 @@ def recovery_preview(fp, saved, published, checks, areas, native, targets):
     ownership = {'state': 'unavailable', 'choices': []}
     if references['published']['state'] == 'ready' and targets:
         try:
-            ownership = _native_intersections(native, targets)
+            ownership = _native_intersections(native, targets, highlight_crossings=(
+                not fp.unresolved and not references['published']['overlaps']['polygons']))
         except (ValueError, GEOSException):
             pass
     return {'references': references, 'image': b64encode(fp.png).decode('ascii') if ready else None,

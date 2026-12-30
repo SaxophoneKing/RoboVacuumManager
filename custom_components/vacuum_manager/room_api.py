@@ -18,7 +18,7 @@ from .const import CALIBRATION, DOMAIN, EXPECTED_MAP, MAP_UID, UPSTREAM, VACUUM_
 from .discovery import discover, map_entries, matching_device_entries, robovac_entries
 from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
-from .native_divide_test import CONFIRM, TEST_KEY, divide_baseline, verify_divide
+from .native_divide_test import BASELINE_KEY, CONFIRM, TEST_KEY, divide_baseline, journal_baseline, verify_divide
 from .native_map_diagnostics import describe_native_map
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
@@ -107,6 +107,8 @@ def _area_catalog(areas, floors):
 
 
 def _result(hass, context, layout):
+    if layout and BASELINE_KEY in layout:
+        layout = {k: v for k, v in layout.items() if k != BASELINE_KEY}
     return {**context, "build_id": BUILD_ID, "layout": layout, **_area_catalog(*_choices(hass))}
 
 
@@ -442,7 +444,7 @@ async def _publish_robot_draft(hass, connection, msg, saved, snap, binding):
                       'footprint': fp.identity, 'regions': regions, 'revision': old.get('revision', 0) + 1,
                       'space_calibration': ctx['legacy_signature'], 'robot_draft_revision': saved['revision'],
                       'native_sync': 'unconfirmed' if old.get('native_sync') == 'unconfirmed' else 'not_requested',
-                      **({TEST_KEY: old[TEST_KEY]} if TEST_KEY in old else {})}
+                      **{key: old[key] for key in (TEST_KEY, BASELINE_KEY) if key in old}}
             await store.async_save(layout)
         except Exception:
             if created:
@@ -521,6 +523,7 @@ async def _read_divide_result(hass, connection, fresh, baseline, dry, binding):
     # Read only; a save may not appear on the first refresh. Never issue a
     # second write, including if the write reply timed out or was refused.
     outcome = {'state': 'unavailable'}
+    rank = {'unavailable': 0, 'unchanged': 1, 'unexpected': 2, 'footprint_changed': 3, 'split_observed': 4}
     snapshot = fresh
     for delay in (1, 3):
         await sleep(delay)
@@ -528,13 +531,18 @@ async def _read_divide_result(hass, connection, fresh, baseline, dry, binding):
             if _context(hass, connection) != binding:
                 return {'state': 'map_changed'}
             await _refresh_map(hass, snapshot)
+            if _context(hass, connection) != binding:
+                return {'state': 'map_changed'}
             snapshot = await _snapshot(hass, *binding)
             check = await hass.async_add_executor_job(verify_divide, fresh, snapshot, baseline, dry)
             _source(hass, snapshot)
+            if _context(hass, connection) != binding:
+                return {'state': 'map_changed'}
             if check['state'] in ('verified', 'map_changed'):
                 return check
-            # Do not overwrite an unexpected partition with 'unchanged'.
-            if outcome['state'] != 'unexpected':
+            # Preserve evidence of a changed partition. If a later read
+            # conflicts, never let the earlier split observation clear sync.
+            if rank[check['state']] >= rank[outcome['state']]:
                 outcome = check
         except Exception:
             continue
@@ -574,12 +582,14 @@ async def _test_native_divide(hass, connection, msg, saved, snap, binding):
             _source(hass, fresh)
             return True
 
+        evidence = await hass.async_add_executor_job(journal_baseline, fresh, baseline, dry)
         if not session[2]() or not guard():
             raise ValueError('The robot, map or direct session changed. No Divide was sent.')
         # Durably reserve the attempt before the socket call. A restart,
         # cancellation or lost browser reply cannot arm a duplicate send.
-        pending = {TEST_KEY: {'state': 'pending', 'published_revision': dry['published_revision'],
-                               'segment': dry['segment']}, 'native_sync': 'unconfirmed'}
+        pending = {BASELINE_KEY: evidence, 'native_sync': 'unconfirmed',
+                   TEST_KEY: {'state': 'pending', 'published_revision': dry['published_revision'],
+                              'segment': dry['segment']}}
         await store.async_save({**layout, **pending})
         result, attempts, request_id = await send_lan_split(session, api, dry, guard)
         if not attempts and result.status == 'not_sent':
@@ -590,7 +600,7 @@ async def _test_native_divide(hass, connection, msg, saved, snap, binding):
                    'published_revision': dry['published_revision'], 'segment': dry['segment'], 'readback': readback}
         resolved = (readback['state'] == 'verified' or
                     (result.status == 'refused' and not result.retry_ack_seen and readback['state'] == 'unchanged'))
-        await store.async_save({**layout, TEST_KEY: receipt,
+        await store.async_save({**layout, BASELINE_KEY: evidence, TEST_KEY: receipt,
                                 'native_sync': layout.get('native_sync', 'not_requested') if resolved else 'unconfirmed'})
         return receipt
 
