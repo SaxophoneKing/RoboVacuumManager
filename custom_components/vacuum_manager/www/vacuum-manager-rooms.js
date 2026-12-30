@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.23 / build 513f2470e3ad6b486f74
+// Vacuum Manager Room Editor 0.3.24 / build 9fbc7e46609661c93eb8
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '513f2470e3ad6b486f74';
+const ROOM_BUILD = '9fbc7e46609661c93eb8';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -298,9 +298,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
                   <label for="recovery-reference">Saved reference</label><select id="recovery-reference"></select>
                   <label id="recovery-native-label" for="recovery-native">Native segment / Area overlap</label>
                   <select id="recovery-native" aria-describedby="recovery-native-detail"></select>
+                  <button type="button" id="recovery-repair-toggle" aria-pressed="false" hidden>Preview coverage repair</button>
                 </div>
                 <p id="recovery-coverage" role="status" aria-live="polite"></p>
                 <p id="recovery-native-detail" class="muted"></p>
+                <p id="recovery-repair-note" class="muted" role="status"></p>
+                <div id="recovery-repair-review" class="tools" hidden>
+                  <label for="recovery-gap">Review gap</label><select id="recovery-gap"></select>
+                  <label id="recovery-gap-room-label" for="recovery-gap-room">Preview room</label>
+                  <select id="recovery-gap-room" aria-describedby="recovery-gap-detail"></select>
+                </div>
+                <p id="recovery-gap-detail" class="muted" role="status" hidden></p>
                 <svg id="recovery-map" role="img" aria-label="Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot" viewBox="0 0 1 1">
                   <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
                 </svg>
@@ -369,7 +377,25 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _bindRobot(){
     this.q('native-check').onclick=()=>this._checkNative();
     this.q('native-diag-read').onclick=()=>this._readNativeDiagnostics();
-    this.q('recovery-reference').onchange=()=>this._renderRecovery(true);
+    this.q('recovery-reference').onchange=()=>{this._resetCoverageRepair();this._renderRecovery(true);};
+    this.q('recovery-repair-toggle').onclick=()=>{
+      if(this._repairPlan()?.state!=='ready')return;
+      this._coverageRepair.active=!this._coverageRepair.active;
+      this._renderRecovery();
+    };
+    this.q('recovery-gap').onchange=()=>{
+      this._coverageRepair.gap=Number(this.q('recovery-gap').value);
+      this._renderRecovery();
+    };
+    this.q('recovery-gap-room').onchange=()=>{
+      const {active,gap,choices}=this._coverageRepair;
+      const part=this._repairPlan()?.gaps?.[gap];
+      if(!active||!part||part.rooms.length<2)return;
+      const value=this.q('recovery-gap-room').value;
+      if(value==='')choices.delete(gap);
+      else if(part.rooms.includes(Number(value)))choices.set(gap,Number(value));
+      this._renderRecovery();
+    };
     this.q('recovery-native').onchange=()=>this._renderRecovery();
     this.q('native-lan-check').onclick=()=>void this._checkLanSession();
     this.q('native-lan-rpc').onclick=()=>void this._testLanRpc();
@@ -894,7 +920,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _clearRecovery(){
     if(this._recoveryUrl)URL.revokeObjectURL(this._recoveryUrl);
-    this._recoveryUrl=null;this._recovery=null;
+    this._recoveryUrl=null;this._recovery=null;this._resetCoverageRepair();
     this.q('recovery-preview').hidden=true;
     this.q('recovery-references').replaceChildren();
     this.q('recovery-layers').replaceChildren();
@@ -939,13 +965,72 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(this._nativeDiagRun===run){this._recovery=null;status.textContent=err?.message||'The recovery map image could not be displayed.';}
     }finally{if(url)URL.revokeObjectURL(url);}
   }
+  _resetCoverageRepair(){this._coverageRepair={active:false,gap:null,choices:new Map()};}
+  _repairPlan(){
+    if(!this._hass?.user?.is_admin||this.q('recovery-reference').value!=='published')return null;
+    return this._recovery?.references.published.repair;
+  }
+  _renderCoverageRepair(ref,plan,layers,labels,span,roomName){
+    const {choices}=this._coverageRepair;
+    const roomFor=(part,i)=>part.rooms.length===1?part.rooms[0]:choices.get(i);
+    const remaining=plan.gaps.filter((part,i)=>roomFor(part,i)===undefined);
+    const amount=value=>`${value>0&&value<.0005?'<0.001':Number(value.toFixed(3))} px\u00b2`;
+    const review=plan.gaps.map((part,i)=>({part,i}));
+    const selected=review.find(({i})=>i===this._coverageRepair.gap)??
+      review.find(({part})=>part.rooms.length>1)??review.find(({part})=>!part.rooms.length)??review[0];
+    this._coverageRepair.gap=selected?.i??null;
+    const reviewControls=this.q('recovery-repair-review'),gapSelect=this.q('recovery-gap');
+    const roomSelect=this.q('recovery-gap-room'), detail=this.q('recovery-gap-detail');
+    reviewControls.hidden=detail.hidden=!selected;
+    if(selected){
+      gapSelect.replaceChildren(...review.map(({part,i})=>option(String(i),`Gap ${i+1} (${amount(part.px2)})`+
+        (part.rooms.length===1?` — proposed for room ${part.rooms[0]+1}`:
+          choices.has(i)?' — preview choice set':part.rooms.length?' — choose room':' — no adjacent room'))));
+      gapSelect.value=String(selected.i);
+      const {part,i}=selected;
+      this.q('recovery-gap-room-label').hidden=roomSelect.hidden=part.rooms.length<2;
+      roomSelect.replaceChildren(option('','Leave unresolved'),...part.rooms.map(j=>option(String(j),`${j+1}. ${roomName(ref.rooms[j])}`)));
+      roomSelect.value=choices.has(i)?String(choices.get(i)):'';
+      detail.textContent=part.rooms.length===1?`Gap ${i+1} is proposed for ${part.rooms[0]+1}. ${roomName(ref.rooms[part.rooms[0]])}, the only room sharing an edge.`:
+        part.rooms.length?`Gap ${i+1} shares an edge with more than one room. Your choice is for this preview only.`:
+        `Gap ${i+1} shares no edge with a saved room on the current floor. It stays uncovered and needs separate review.`;
+    }
+    const patched=plan.gaps.length-remaining.length;
+    this.q('recovery-coverage').textContent=`Proposed floor: ${amount(remaining.reduce((sum,p)=>sum+p.px2,0))} uncovered (yellow); `+
+      `${ref.overlaps.px2===0&&ref.overlaps.polygons.length?'<0.001':ref.overlaps.px2} px\u00b2 covered by multiple outlines (red); `+
+      `0 px\u00b2 outside known floor after trimming. ${patched} gap patch(es) filled; ${remaining.length} unresolved.`;
+    const empty=plan.rooms.filter(room=>!room.polygons.length).length;
+    this.q('recovery-repair-note').textContent='Preview only. Green marks proposed fills; yellow gaps and red overlaps still need review. '+
+      'Area assignments are unchanged. Nothing is saved, published, or sent to the robot.'+
+      (empty?` ${empty} saved room(s) have no floor left after trimming; their assignments are still listed.`:'');
+    plan.gaps.forEach((part,i)=>{
+      const room=roomFor(part,i),match=room!==undefined;
+      layers.append(this._path(part.polygons,match?'#1ac68e':'#ffdc3d','.73',false));
+      if(selected?.i===i){
+        const outline=this._path(part.polygons,'#fff','0',true);
+        outline.setAttribute('stroke-dasharray','5 3');layers.append(outline);
+        labels.push(this._mapLabel(part.label,match?`Gap ${i+1} → ${room+1}`:`Gap ${i+1}`,span,.028));
+      }
+    });
+  }
   _renderRecovery(resetNative=false){
     if(!this._recovery||!this._hass?.user?.is_admin)return;
     const selected=this.q('recovery-reference').value;
     const {references,size,native_intersections:native,unresolved_cells:unresolved}=this._recovery;
     const ref=references[selected];if(ref?.state!=='ready')return;
+    const repair=this._repairPlan(),toggle=this.q('recovery-repair-toggle');
+    const proposed=repair?.state==='ready'&&this._coverageRepair.active;
+    toggle.hidden=repair?.state!=='ready';toggle.setAttribute('aria-pressed',String(proposed));
+    this.q('recovery-map').setAttribute('aria-label',proposed?
+      'Proposed repair outlines, fills and remaining floor coverage issues':
+      'Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot');
+    this.q('recovery-repair-review').hidden=this.q('recovery-gap-detail').hidden=true;
+    this.q('recovery-repair-note').textContent=({needs_fresh_map:'Coverage repair needs a fresh diagnostic map read.',
+      unclassified_floor:'Coverage repair is unavailable while the map has unclassified cells.',
+      no_changes:'No coverage changes to preview against this map.',too_complex:'Coverage repair exceeds preview limits.',
+      unavailable:'Could not calculate a coverage repair from this snapshot.'})[repair?.state]||'';
     const nativeSelect=this.q('recovery-native'), nativeLabel=this.q('recovery-native-label');
-    nativeSelect.hidden=nativeLabel.hidden=selected!=='published'||native.state!=='ready';
+    nativeSelect.hidden=nativeLabel.hidden=proposed||selected!=='published'||native.state!=='ready';
     const px=record=>`${record.px2===0&&record.polygons.length?'<0.001':record.px2} px²`;
     if(resetNative){
       nativeSelect.replaceChildren(option('','None'),...(nativeSelect.hidden?[]:native.choices.map((part,i)=>
@@ -959,7 +1044,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (outline?.length?'Cyan: current native segment outline. ':'')+
       (choice.larger_overlap_area?`The segment mostly overlaps ${choice.larger_overlap_area} but extends into ${choice.area_name}. `:'')+
       'This is an intersection, not verified native ownership.':
-      selected==='published'&&native.state==='too_complex'?'Native overlap overlays exceed preview limits; see the segment table.':
+      !proposed&&selected==='published'&&native.state==='too_complex'?'Native overlap overlays exceed preview limits; see the segment table.':
       nativeSelect.hidden?'':'Select a native overlap to see where a segment intersects a published Area.';
     this.q('recovery-coverage').textContent=`Current floor: ${px(ref.gaps)} uncovered (yellow); ${px(ref.overlaps)} covered by multiple saved outlines (red). `+
       `Saved outlines outside known floor: ${px(ref.outside)} (gray dashes). `+
@@ -967,15 +1052,20 @@ class VacuumManagerRoomEditor extends HTMLElement {
         'Coverage counts outlines, not Area assignments or native segment ownership.');
     const layers=this.q('recovery-layers'),areas=this.q('recovery-areas'),labels=[];
     layers.replaceChildren();areas.replaceChildren();
+    const roomName=room=>({area:room.name,pending:`${room.name} (pending new Area)`,
+      missing:`${room.name} (Area no longer found)`,unassigned:'Unassigned'})[room.assignment];
+    const span=Math.min(...size);
     for(const [i,room] of ref.rooms.entries()){
       const color=COLORS[i%COLORS.length],item=document.createElement('li');
-      item.textContent={area:room.name,pending:`${room.name} (pending new Area)`,missing:`${room.name} (Area no longer found)`,unassigned:'Unassigned'}[room.assignment];
+      const displayed=proposed?repair.rooms[i]:room;
+      item.textContent=roomName(room)+(proposed&&!displayed.polygons.length?' — no floor in proposal':'');
       areas.append(item);
-      layers.append(this._path(room.polygons,color,'.18',false));
-      labels.push(this._mapLabel(room.label,String(i+1),Math.min(...size),.034));
+      if(displayed.polygons.length)layers.append(this._path(displayed.polygons,color,'.18',false));
+      if(displayed.label)labels.push(this._mapLabel(displayed.label,String(i+1),span,.034));
     }
-    for(const [part,color,opacity,dashed] of [[ref.outside,'#64748b','.20',true],[ref.gaps,'#ffdc3d','.73'],
-      [ref.overlaps,'#f53131','.76'],[choice,'#bd55f5','.79']]){
+    if(proposed)this._renderCoverageRepair(ref,repair,layers,labels,span,roomName);
+    for(const [part,color,opacity,dashed] of [[proposed?null:ref.outside,'#64748b','.20',true],
+      [proposed?null:ref.gaps,'#ffdc3d','.73'],[ref.overlaps,'#f53131','.76'],[choice,'#bd55f5','.79']]){
       if(!part?.polygons.length)continue;
       const path=this._path(part.polygons,color,opacity,false);
       if(dashed)path.setAttribute('stroke-dasharray','7 4');

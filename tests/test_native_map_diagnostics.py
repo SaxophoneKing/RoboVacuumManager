@@ -104,6 +104,11 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(shape_of({'polygons': mask['polygons']}, [20, 4])[0].equals(expected))
         self.assertEqual(published['gaps'], {'px2': 0, 'polygons': []})
         self.assertEqual(published['overlaps'], {'px2': 0, 'polygons': []})
+        repair = published['repair']
+        self.assertEqual(repair['state'], 'ready')
+        self.assertEqual(repair['gaps'], [])
+        self.assertTrue(shape_of(repair['rooms'][0], [20, 4])[0].equals(box(0, 0, 4, 4).union(box(8, 0, 12, 4))))
+        self.assertNotIn('repair', draft)
         choices = preview['native_intersections']['choices']
         kitchen = next(row for row in choices if row['segment'] == 4 and row['area_name'] == 'Kitchen')
         self.assertEqual(kitchen['px2'], 16)
@@ -154,7 +159,9 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         report, = self.results
         self.assertEqual(report['comparison']['published_frame'], 'differs')
         self.assertEqual(report['overlap_status'], 'frame_not_verified')
-        self.assertEqual(report['recovery']['references']['published']['state'], 'frame_not_verified')
+        published = report['recovery']['references']['published']
+        self.assertEqual(published['state'], 'frame_not_verified')
+        self.assertNotIn('repair', published)
         self.assertIsNone(report['recovery']['image'])
         self.assertEqual([r['id'] for r in report['segments']], [3,4,8])
 
@@ -191,6 +198,29 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(report['comparison']['draft_revision'])
         self.assertIn('No refresh was requested', report['warning'])
         self.home.refresh.assert_not_awaited()
+
+    async def test_repair_only_on_fresh_classified_snapshot(self):
+        original = await api._snapshot(self.hass, *self.binding)
+        self.published.old = {'schema': 3, 'revision': 10, 'size': [20, 4],
+                              'signature': original['context']['signature'],
+                              'footprint': original['footprint'].identity, 'space_calibration': 'calibration',
+                              'regions': [self.region('k', 'kitchen', 0, 20)]}
+        self.home._discovery_completed = False
+        await self.read()
+        cached = self.results[-1]
+        self.assertEqual(cached['freshness'], 'cached')
+        self.assertEqual(cached['recovery']['references']['published']['repair'], {'state': 'needs_fresh_map'})
+        self.home._discovery_completed = True
+        self.current = content(5, 1, bytes([39, 7, 3, 39, 39]))
+        await self.read()
+        report = self.results[-1]
+        self.assertEqual(report['freshness'], 'refreshed')
+        self.assertEqual((report['scan_cells'], report['unknown_cells']), (1, 1))
+        ref = report['recovery']['references']['published']
+        self.assertEqual(ref['state'], 'ready')  # The original diagnostic remains visible.
+        self.assertEqual(ref['repair'], {'state': 'unclassified_floor'})
+        self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
 
     async def test_refresh_timeout_distinguishes_cache_from_no_result(self):
         async def slow():

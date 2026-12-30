@@ -647,7 +647,7 @@ async def _collect_native_diagnostics(hass, connection):
     saved = await draft_store.async_load() or {}
     published = await published_store.async_load() or {}
     result = await hass.async_add_executor_job(describe_native_map, snap, saved, published,
-        _reported_room_names(records), table_ids, *_choices(hass))
+        _reported_room_names(records), table_ids, *_choices(hass), freshness)
     if _context(hass, connection) != binding or select_v1_coordinator(*_upstream(hass, selected)) is not coord:
         raise ValueError('The configured map or vacuum changed during diagnostics. No report was returned.')
     _source(hass, snap)
