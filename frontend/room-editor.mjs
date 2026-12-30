@@ -1058,7 +1058,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     }
     if(overlay?.rejection){
       const trial=overlay.rejection;
-      const detached=trial.detached?.polygons;
+      const conditional=trial.conditional_detached?.pieces||[];
+      const detached=[...conditional,...(trial.detached?[trial.detached]:[])];
       if(trial.component_polygons?.length){
         const component=this._path(trial.component_polygons,'#ff8a33','.28',false);
         component.setAttribute('stroke-dasharray','7 4');layers.append(component);
@@ -1067,9 +1068,17 @@ class VacuumManagerRoomEditor extends HTMLElement {
         if(patch.polygons.length)layers.append(this._path(patch.polygons,trial.ownership.status==='split_rooms'&&patch.side===2?
           '#a78bfa':'#e879f9','.67',false));
       }
-      if(detached?.length){
-        const piece=this._path(detached,'#fbbf24','.43',false);
+      for(const part of detached){
+        if(!part.polygons?.length)continue;
+        const piece=this._path(part.polygons,'#fbbf24','.43',false);
         piece.setAttribute('stroke-dasharray','7 4');layers.append(piece);
+      }
+      for(const part of conditional){
+        const ring=part.polygons[0]?.[0];
+        if(ring?.length){
+          const center=ring.length<1600?roomLabelPoint(ring):ring[0];
+          labels.push(this._mapLabel(center,`C${part.number}`,span,.028));
+        }
       }
       if(trial.stroke)layers.append(this._surfaceLine(trial.stroke,'#202020',6,false),this._surfaceLine(trial.stroke,'#fff',3,true));
       if(trial.rounded)layers.append(this._surfaceLine(trial.rounded,'#67e8f9',2,false));
@@ -1137,7 +1146,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       rounding_moves_boundary:'Rounding moves the target boundary',
       no_joined_stroke:'No straight candidate spanned the two intended components',
       focus_room_not_separated:'The tested cut did not isolate the missing room on its own',
-      additional_detached_uncertainty:'Another detached component is unresolved; this review can model only one',
+      additional_detached_uncertainty:'Other detached floor could not be verified for the placement review',
       detached_grid_outline_mismatch:'Detached floor is modeled at cell centres only; the saved outline still differs and no merge is proposed for this room',
       incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason);
     list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
@@ -1204,7 +1213,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         const why={stroke_crosses_piece:'the cut also crosses this piece',mixed_target_rooms:'the piece overlaps multiple saved target rooms',
           target_absent_from_outputs:'the piece is entirely in one saved target room that is absent from both candidate outputs',
           no_target_room:'the piece has no saved target room overlap',inexact_coverage:'one candidate output could not account for the entire piece'};
-        text+=` ${trial.conditional_detached?'Detached piece (not cut; native assignment unknown)':'First blocking detached piece'}: component ${piece.number}, ${piece.px2} px²`+
+        text+=` First blocking detached piece: component ${piece.number}, ${piece.px2} px²`+
           (piece.polygons.length?' (amber dashes)':'')+`; ${why[piece.status]}. `+
           (piece.rooms.length?`Saved overlap: ${piece.rooms.map(p=>`${room(p.room)} (${p.px2} px²)`).join(' + ')}. `:'')+
           `Candidate outputs: ${piece.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}.`;
@@ -1224,15 +1233,26 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       if(trial.conditional_detached){
         const review=trial.conditional_detached;
-        if(review.scope_limit){
-          text+=' Conditional search limit reached; neither placement was evaluated.';
+        const list=review.pieces.map(p=>`component ${p.number}${p.polygons.length?` (amber C${p.number})`:''}: `+
+          `${room(p.room)}, ${p.cells} cells, ${p.px2} px\u00b2`);
+        text+=` Detached pieces (not cut; native assignment unknown): ${list.join('; ')}.`;
+        if(review.blocked_components?.length){
+          text+=` No placements evaluated: other unverified detached component(s) ${review.blocked_components.join(', ')}.`;
+        }else if(review.scope_limit){
+          text+=` Conditional search limit reached; none of ${review.total_placements} placements were evaluated.`;
         }else{
           if(review.grid_only)text+=' Initial cut matches cell centres only, not the exact outline.';
           const n=review.outcomes.filter(b=>b.state==='path_found').length;
-          const incomplete=review.outcomes.some(b=>b.state==='limited');
-          text+=` Modeled follow-on Divide path: ${n} of 2 placements${incomplete?' (search incomplete)':''}.`;
+          const incomplete=review.outcomes.filter(b=>b.state==='limited').length;
+          text+=` Modeled follow-on Divide path: ${n} of ${review.outcomes.length} evaluated placements`+
+            ` (${review.total_placements} total; ${review.not_evaluated} not evaluated`+
+            (incomplete?`; ${incomplete} follow-on search(es) incomplete`:'')+').';
+          if(review.not_evaluated!=='0')text+=' All placements other than those listed below were not evaluated.';
+          const outputs=review.outputs_rooms.map((group,i)=>`output ${i+1} (${group.map(room).join(' + ')})`);
           for(const b of review.outcomes){
-            text+=` If the whole piece stays with ${b.with_rooms.map(room).join(' + ')}: `;
+            const allocation=b.components_by_output.map((pieces,i)=>
+              `${outputs[i]}: ${pieces.length?pieces.map(c=>`C${c}`).join(' + '):'none'}`);
+            text+=` Placement ${b.placement} [${allocation.join('; ')}]: `;
             if(b.state==='path_found'){
               text+=`${b.divides.length} follow-on Divide(s) to produce single-target fragments. `+
                 b.divides.map(d=>`${d.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}${d.grid_only?' (cell centres only)':''}`).join('; ')+'.';
@@ -1243,7 +1263,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
             }
           }
         }
-        text+=' A fresh native read-back would have to verify the cut and identify the output holding the intact piece. '+
+        text+=' A fresh native read-back would have to verify the cut and identify the output holding each intact piece. '+
           'Not counted as a proposed edit, Merge, or resolved room.';
       }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
