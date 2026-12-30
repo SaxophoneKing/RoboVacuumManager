@@ -334,7 +334,8 @@ class LocalAreaPublishTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, 'Store', lambda *args: Store(None)), patch.object(
                 api.websocket_api, 'async_register_command', lambda _, handler: registered.append(handler), create=True):
             api.setup_room_api(self.hass)
-        self.assertEqual(registered, [api.robot_room_draft, api.native_map_diagnostics, api.check_lan_session, api.test_lan_rpc])
+        self.assertEqual(registered, [api.robot_room_draft, api.native_map_diagnostics, api.save_repair_draft,
+                                      api.check_lan_session, api.test_lan_rpc])
 
     async def _publish_for_preflight(self, *, merge=False):
         from test_space_cleaning import api as space_api

@@ -31,6 +31,7 @@ from .robot_room_draft import (
 )
 from .room_layout import shape_rings
 from .room_operations import check_publish, check_trace, describe, request_regions, resolve, review_edit, surface_edit
+from .room_recovery import build_repaired_draft
 from .settings import _coordinates_valid
 
 _KEY = f"{DOMAIN}.room_editor"
@@ -51,6 +52,7 @@ def setup_room_api(hass):
     # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
     websocket_api.async_register_command(hass, native_map_diagnostics)
+    websocket_api.async_register_command(hass, save_repair_draft)
     websocket_api.async_register_command(hass, check_lan_session)
     websocket_api.async_register_command(hass, test_lan_rpc)
 
@@ -605,8 +607,7 @@ async def _test_native_divide(hass, connection, msg, saved, snap, binding):
         return receipt
 
 
-async def _collect_native_diagnostics(hass, connection):
-    binding = _context(hass, connection)
+async def _refresh_diagnostic_snapshot(hass, connection, binding):
     _, selected, _ = binding
     check_versions()
     coord = select_v1_coordinator(*_upstream(hass, selected))
@@ -639,6 +640,14 @@ async def _collect_native_diagnostics(hass, connection):
     freshness = 'refreshed' if refreshed and snap['content'] is not before.get(snap['flag']) else 'cached'
     if freshness == 'cached' and warning is None:
         warning = 'Core returned no replacement active-map snapshot.'
+    return snap, freshness, warning, coord
+
+
+async def _collect_native_diagnostics(hass, connection):
+    binding = _context(hass, connection)
+    snap, freshness, warning, coord = await _refresh_diagnostic_snapshot(hass, connection, binding)
+    _, selected, _ = binding
+    home = coord.properties_api.home
     records = tuple(getattr(home, 'current_rooms', None) or ())
     table_ids = {key for room in records if type(key := getattr(room, 'segment_id', None)) is int and 1 <= key <= 31}
     # Read local references without committing, modifying or rearming anything.
@@ -679,6 +688,61 @@ async def native_map_diagnostics(hass, connection, msg):
         _send_error(connection, msg, err)
     else:
         connection.send_result(msg['id'], result)
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): f'{DOMAIN}/room_layout/save_repair_draft',
+    vol.Required('build_id'): str,
+    vol.Required('stamp'): str,
+    vol.Required('draft_revision'): int,
+    vol.Required('published_revision'): int,
+    vol.Required('choices'): list,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def save_repair_draft(hass, connection, msg):
+    """Explicitly replace the local draft slot; do not publish or edit the robot."""
+    if msg.get('build_id') != BUILD_ID:
+        connection.send_error(msg['id'], 'build_mismatch',
+                              'Room editor and backend builds do not match. Reload Home Assistant.')
+        return
+    diagnostic_lock = hass.data[_DIAGNOSTIC_KEY]
+    if diagnostic_lock.locked():
+        connection.send_error(msg['id'], 'diagnostics_busy', 'Another map read is already running.')
+        return
+    try:
+        async with diagnostic_lock:
+            binding = _context(hass, connection)
+            async with timeout(_DIAGNOSTIC_SECONDS):
+                snap, freshness, warning, coord = await _refresh_diagnostic_snapshot(hass, connection, binding)
+            if freshness != 'refreshed':
+                raise ValueError(f'No fresh map was confirmed. No draft was saved. {warning or "Read diagnostics again."}')
+            draft_store, draft_lock = hass.data[_DRAFT_KEY]
+            published_store, published_lock = hass.data[_KEY]
+            # Use the same lock order as the normal draft publish path.
+            async with draft_lock, published_lock:
+                draft = await draft_store.async_load() or {}
+                published = await published_store.async_load() or {}
+                revision = draft.get('revision', 0)
+                if revision != msg['draft_revision'] or published.get('revision') != msg['published_revision']:
+                    raise ValueError('The saved draft or published layout changed. Read diagnostics again before replacing it.')
+                areas, floors = _choices(hass)
+                regions = await hass.async_add_executor_job(build_repaired_draft, snap, draft, published,
+                                                            areas, floors, msg['stamp'], msg['choices'])
+                if _context(hass, connection) != binding or select_v1_coordinator(*_upstream(hass, binding[1])) is not coord:
+                    raise ValueError('The configured map changed during repair. Read diagnostics again.')
+                _source(hass, snap)
+                if _choices(hass) != (areas, floors):
+                    raise ValueError('The Areas or floors changed during repair. Read diagnostics again.')
+                await draft_store.async_save({'signature': snap['context']['signature'],
+                                              'footprint': snap['footprint'].identity, 'revision': revision + 1,
+                                              'regions': regions, 'new_rooms': [], 'published': False})
+    except TimeoutError:
+        connection.send_error(msg['id'], 'repair_timeout', 'The repair did not finish. Check the saved draft before retrying.')
+    except Exception as err:
+        _send_error(connection, msg, err)
+    else:
+        connection.send_result(msg['id'], {'draft_revision': revision + 1, 'published_revision': msg['published_revision']})
 
 
 @websocket_api.websocket_command({vol.Required('type'): f'{DOMAIN}/room_layout/lan_session'})

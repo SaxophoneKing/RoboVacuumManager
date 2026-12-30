@@ -730,8 +730,14 @@ test('published repair preview trims outlines, exposes gap choices and leaves ed
   assert.equal(owner.hidden,true);
   assert.match(e.q('recovery-gap-detail').textContent,/proposed for 1\. Kitchen/);
   gap.value='2';gap.onchange();
-  assert.equal(owner.hidden,true);
-  assert.match(e.q('recovery-gap-detail').textContent,/shares no edge/);
+  assert.equal(owner.hidden,false);
+  assert.equal(owner.value,'');
+  assert.match(e.q('recovery-gap-detail').textContent,/has no adjacent room/);
+  assert.deepEqual(owner.children.map(n=>n.label),['Leave unresolved','1. Kitchen','2. Dining','3. Hall']);
+  owner.value='0';owner.onchange();
+  assert.match(coverage(),/0 px² uncovered/);
+  owner.value='';owner.onchange();
+  assert.match(coverage(),/6 px² uncovered/);
   gap.value='1';gap.onchange();
   assert.equal(owner.value,'1');
   owner.value='';owner.onchange();
@@ -770,4 +776,90 @@ test('a cached diagnostic keeps the original preview but explains why repair is 
   assert.equal(e.q('recovery-repair-toggle').hidden,true);
   assert.match(e.q('recovery-repair-note').textContent,/needs a fresh diagnostic map read/);
   assert.equal(e.q('recovery-repair-review').hidden,true);
+});
+
+function saveRepairFixture(build){
+  const report=repairFixture(build),ref=report.recovery.references.published;
+  ref.overlaps={px2:0,polygons:[]};
+  ref.repair.save={stamp:'fixture-stamp',draft_revision:4};
+  return report;
+}
+
+function chooseCompleteRepair(e){
+  const gap=e.q('recovery-gap'),owner=e.q('recovery-gap-room');
+  gap.value='1';gap.onchange();owner.value='1';owner.onchange();
+  gap.value='2';gap.onchange();owner.value='2';owner.onchange();
+}
+
+test('saving a reviewed repair confirms replacement, sends choices only and reopens the draft without publishing',async()=>{
+  const questions=[];
+  let confirm=false;
+  const {e,calls}=draftEditor(question=>{questions.push(question);return confirm;});
+  const report=saveRepairFixture(e.testBuild);
+  e._bindRobot();
+  let finish,reloads=0;
+  e._loadRobot=async()=>{reloads++;};
+  e._hass.callWS=msg=>{
+    calls.push(msg);
+    if(msg.type.endsWith('/native_map_diagnostics'))return Promise.resolve(report);
+    assert.match(msg.type,/save_repair_draft$/);
+    return new Promise(resolve=>{finish=resolve;});
+  };
+  await e.q('native-diag-read').onclick();
+  e.q('recovery-repair-toggle').onclick();
+  const save=e.q('recovery-save-repair');
+  assert.equal(save.disabled,true);
+  assert.match(e.q('recovery-save-note').textContent,/Assign every remaining yellow gap/);
+  chooseCompleteRepair(e);
+  assert.match(e.q('recovery-coverage').textContent,/0 px² uncovered.*0 unresolved/);
+  assert.deepEqual(e.q('recovery-areas').children.map(n=>n.textContent),['Kitchen','Dining','Hall']);
+  e.dirty=true;e._render();
+  assert.equal(save.disabled,true);
+  assert.match(e.q('recovery-save-note').textContent,/current editor changes/);
+  await save.onclick();
+  assert.equal(questions.length,0);
+  e.dirty=false;e._render();
+  assert.equal(save.disabled,false);
+  await save.onclick();
+  assert.match(questions[0],/Replace saved draft 4.*published layout 9/);
+  assert.equal(calls.length,1);
+  confirm=true;
+  const waiting=save.onclick();
+  assert.equal(save.disabled,true);
+  assert.equal(e.q('native-diag-read').disabled,true);
+  assert.equal(e.q('recovery-gap-room').disabled,true);
+  await save.onclick();
+  assert.equal(calls.length,2);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])),{
+    type:'vacuum_manager/room_layout/save_repair_draft',build_id:e.testBuild,
+    stamp:'fixture-stamp',draft_revision:4,published_revision:9,choices:[[1,1],[2,2]],
+  });
+  finish({draft_revision:5,published_revision:9});await waiting;
+  assert.equal(reloads,1);
+  assert.match(e.q('recovery-save-status').textContent,/Saved repair as draft 5.*published layout 9 and the Roborock map are unchanged/i);
+  assert.equal(save.disabled,true);
+  assert.match(e.q('native-diag-receipt').textContent,/Still unconfirmed/);
+});
+
+test('a stale repair error does not reload, retry or silently discard review choices',async()=>{
+  const {e,calls}=draftEditor();
+  const report=saveRepairFixture(e.testBuild);
+  e._bindRobot();
+  e._loadRobot=async()=>{throw new Error('A failed save must not reload.');};
+  e._hass.callWS=async msg=>{
+    calls.push(msg);
+    if(msg.type.endsWith('/native_map_diagnostics'))return report;
+    throw new Error('The floor changed. Read diagnostics again before saving.');
+  };
+  await e.q('native-diag-read').onclick();e.q('recovery-repair-toggle').onclick();
+  chooseCompleteRepair(e);
+  await e.q('recovery-save-repair').onclick();
+  assert.match(e.q('recovery-save-status').textContent,/floor changed/);
+  assert.equal(e.q('recovery-save-repair').disabled,true);
+  assert.equal(e.q('recovery-gap-room').value,'2');
+  await e.q('recovery-save-repair').onclick();
+  assert.equal(calls.length,2);
+  await e.q('native-diag-read').onclick();e.q('recovery-repair-toggle').onclick();
+  assert.match(e.q('recovery-coverage').textContent,/2 unresolved/);
+  assert.equal(e.q('recovery-gap-room').value,'');
 });
