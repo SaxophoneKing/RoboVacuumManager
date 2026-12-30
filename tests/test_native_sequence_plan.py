@@ -34,9 +34,10 @@ class NativeSequencePlanTests(unittest.TestCase):
         self.assertEqual(report['state'], 'planned', report)
         steps = report['steps']
         self.assertEqual([s['kind'] for s in steps], ['divide']*3+['merge']*2)
-        self.assertEqual([s['inputs'] for s in steps[:3]], [['N4'], ['N5'], ['N6']])
+        self.assertEqual([s['inputs'] for s in steps[:3]], [['N5'], ['N6'], ['N4']])
         self.assertEqual([s['outputs_rooms'] for s in steps[3:]], [[[2]], [[4]]])
-        hallway_fragment = next(p for p, rooms in zip(steps[0]['outputs'], steps[0]['outputs_rooms']) if rooms == [2])
+        self.assertEqual([s['affected_floor_cells'] for s in steps[:3]], [2, 2, 6])
+        hallway_fragment = next(p for p, rooms in zip(steps[2]['outputs'], steps[2]['outputs_rooms']) if rooms == [2])
         self.assertEqual(steps[3]['primary'], hallway_fragment)
         self.assertEqual(steps[4]['primary'], 'N3')
         self.assertEqual([r['room'] for r in report['final']], list(range(1, 6)))
@@ -49,6 +50,74 @@ class NativeSequencePlanTests(unittest.TestCase):
         first, second = report['steps']
         self.assertEqual((report['state'], first['kind'], second['kind']), ('planned', 'divide', 'divide'))
         self.assertIn(second['inputs'][0], first['outputs'])
+
+    def test_lookahead_avoids_stranding_disconnected_mixed_children(self):
+        a = box(0,0,20,4)
+        b = box(0,4,8,12).union(box(12,4,20,12))
+        c = box(0,12,8,24).union(box(12,12,20,24))
+        native = {5: unary_union([a,b,c])}
+        with patch.object(planner, '_MAX_LOOKAHEAD_TRIALS', 0):
+            limited = run([a,b,c], native)
+        self.assertEqual(limited['state'], 'partial')
+        self.assertTrue(limited['limited'])
+        self.assertEqual(limited['steps'][0]['affected_floor_cells'], 5)
+        self.assertFalse(limited['steps'][0]['lookahead_reordered'])
+        self.assertEqual(limited['blockers'][0]['checks'][0]['reason'], 'detached_owner_unresolved')
+        report = run([a,b,c], native)
+        self.assertEqual(report['state'], 'planned')
+        first, second = report['steps']
+        self.assertTrue(first['lookahead_reordered'])
+        self.assertCountEqual(first['outputs_rooms'], [[1,2], [3]])
+        self.assertEqual((first['affected_floor_cells'], second['affected_floor_cells']), (12, 5))
+        self.assertIn(second['inputs'][0], first['outputs'])
+
+    def test_carry_mixed_detached_piece_only_when_all_owners_stay_together(self):
+        a,b,c = box(0,0,8,8), box(8,0,16,8), box(16,0,24,8)
+        left,right = box(8,12,16,16), box(16,12,24,16)
+        report = run([a,b.union(left),c.union(right)], {6:unary_union([a,b,c,left,right])})
+        first, = report['steps']
+        self.assertCountEqual(first['outputs_rooms'], [[1], [2,3]])
+        self.assertFalse(first['grid_only'])
+        self.assertEqual(first['detached_pieces'], 1)
+        self.assertEqual(report['state'], 'partial')
+
+    def test_small_overlap_without_competing_centres_is_conditional_not_resolution(self):
+        a,b = box(0,0,8,8), box(8,0,24,8)
+        detached, sliver = box(0,12,8,16), box(0,12,1,16)
+        other = box(0,8,8,12)
+        targets = [a.union(other).union(detached.difference(sliver)), b.union(sliver)]
+        report = run(targets, {6:unary_union([a,b,detached]), 7:other})
+        trial, = report['steps']
+        self.assertEqual(report['state'], 'partial')
+        self.assertTrue(trial['grid_only'])
+        self.assertEqual(trial['affected_floor_cells'], 6)  # 4+2 vs. 8; includes detached floor
+        self.assertEqual(trial['grid_detached'], [{'component':2, 'room':1, 'cells':2, 'other_px2':4}])
+        self.assertFalse(report['final'])
+        self.assertEqual([row['checks'][0]['reason'] for row in report['blockers']],
+                         ['detached_grid_outline_mismatch']*2)
+
+    def test_competing_or_boundary_centres_keep_detached_piece_blocked(self):
+        a,b = box(0,0,8,8), box(8,0,24,8)
+        detached = box(0,12,8,16)
+        for width, counts, ties in ((2, [1,0], 1), (4, [1,1], 0)):
+            with self.subTest(width=width):
+                sliver = box(0,12,width,16)
+                report = run([a.union(detached.difference(sliver)),b.union(sliver)],
+                             {6:unary_union([a,b,detached])})
+                self.assertEqual(report['state'], 'blocked')
+                sample = report['blockers'][0]['rejections']['samples'][0]['detached']
+                self.assertEqual(sample['cell_centres'], {'total': 2, 'ambiguous': ties,
+                    'rooms': [{'room': k+1, 'count': n} for k,n in enumerate(counts)]})
+
+    def test_largest_detached_overlap_absent_from_outputs_never_uses_majority(self):
+        a,b = box(0,0,12,8), box(12,0,24,8)
+        detached, minor = box(0,12,8,16), box(0,12,1,16)
+        report = run([a.union(minor),b,detached.difference(minor)], {5:unary_union([a,b,detached])})
+        self.assertEqual(report['state'], 'blocked')
+        piece = report['blockers'][0]['rejections']['samples'][0]['detached']
+        self.assertEqual(piece['largest_overlap_absent_room'], 3)
+        self.assertEqual(piece['cell_centres'], {'total': 2, 'ambiguous': 0,
+            'rooms': [{'room':1, 'count':0}, {'room':3, 'count':2}]})
 
     def test_merge_can_reach_third_fragment_through_first_merge(self):
         report = run([box(0, 0, 24, 8)], {3: box(0, 0, 12, 8), 4: box(12, 0, 16, 8), 5: box(16, 0, 24, 8)})

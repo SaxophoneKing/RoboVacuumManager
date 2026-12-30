@@ -66,7 +66,7 @@ def rejection_samples(samples, total, budget):
             if 'component_shape' in sample:
                 row['component_polygons'] = overlay(sample['component_shape'], 'polygon', row)
             if 'detached' in sample:
-                status, shape, owners, groups, number = sample['detached']
+                status, shape, owners, groups, number, centres = sample['detached']
                 if status is None:
                     if not owners:
                         status = 'no_target_room'
@@ -80,6 +80,14 @@ def rejection_samples(samples, total, budget):
                                    'rooms': [{'room': k+1, 'px2': round(part.area, 3)} for k, part in owners.items()],
                                    'outputs_rooms': [sorted(k+1 for k in group) for group in groups],
                                    'polygons': overlay(shape, 'polygon', row)}
+                ranked = sorted(owners, key=lambda k: (-owners[k].area, k))
+                if ranked and (len(ranked) == 1 or owners[ranked[0]].area > owners[ranked[1]].area):
+                    largest = ranked[0]
+                    if all(largest not in group for group in groups):
+                        row['detached']['largest_overlap_absent_room'] = largest+1
+                if centres is not None:
+                    row['detached']['cell_centres'] = {'total': centres['total'], 'ambiguous': centres['ambiguous'],
+                        'rooms': [{'room': key+1, 'count': count} for key, count in centres['counts'].items()]}
             if 'crossing' in sample:
                 shape, line = sample['crossing']
                 row['crossings'] = overlay(_crossed_floor(shape, line), 'lines', row)
