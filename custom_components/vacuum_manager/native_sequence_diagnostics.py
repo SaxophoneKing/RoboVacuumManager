@@ -65,8 +65,6 @@ def rejection_samples(samples, total, budget):
         for key in ('alternative', 'focus_room', 'target_component'):
             if sample.get(key) is not None:
                 row[key] = sample[key]
-        if 'conditional_detached' in sample:
-            row['conditional_detached'] = sample['conditional_detached']
         if 'stroke' in sample:
             trace = sample['trace']
             row.update(stroke=_preview_lines(sample['stroke'])[0], stage=trace['stage'])
@@ -75,6 +73,14 @@ def rejection_samples(samples, total, budget):
             if trace.get('cell'):
                 row['cell'] = trace['cell']
         try:
+            if 'conditional_detached' in sample:
+                row['conditional_detached'] = review = dict(sample['conditional_detached'], pieces=[])
+                for number, shape, owner, cells in sample['detached_inventory']:
+                    piece = {'number': number, 'room': owner+1, 'cells': cells, 'px2': round(shape.area, 3),
+                             'polygons': []}
+                    review['pieces'].append(piece)
+                for piece, (_, shape, _, _) in zip(review['pieces'], sample['detached_inventory'], strict=True):
+                    piece['polygons'] = overlay(shape, 'polygon', row)
             if 'component_shape' in sample:
                 row['component_polygons'] = overlay(sample['component_shape'], 'polygon', row)
             if 'detached' in sample:

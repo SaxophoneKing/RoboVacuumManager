@@ -106,7 +106,7 @@ class NativeSequencePlanTests(unittest.TestCase):
         self.assertEqual(report['state'], 'blocked')
         trial = next(row for row in report['blockers'][0]['rejections']['samples'] if row.get('alternative')=='focus')
         self.assertEqual(trial['focus_room'], 1)
-        self.assertEqual(trial['detached']['largest_overlap_absent_room'], 5)
+        self.assertEqual(trial['conditional_detached']['pieces'][0]['room'], 5)
         self.assertEqual([b['state'] for b in trial['conditional_detached']['outcomes']],
                          ['no_path_found', 'no_path_found'])
 
@@ -122,10 +122,12 @@ class NativeSequencePlanTests(unittest.TestCase):
         self.assertEqual(report['final'], [])
         first = report['blockers'][0]['rejections']['samples'][0]
         self.assertEqual(first['focus_room'], 1)
-        self.assertEqual(first['detached']['cell_centres'],
-                         {'total': 2, 'ambiguous': 0, 'rooms': [{'room': 3, 'count': 2}]})
-        self.assertTrue(layout.shape_of({'polygons':first['detached']['polygons']}, (160,160))[0].equals(orphan))
-        branches = {tuple(b['with_rooms']): b for b in first['conditional_detached']['outcomes']}
+        review = first['conditional_detached']
+        piece, = review['pieces']
+        self.assertEqual((piece['room'], piece['cells']), (3, 2))
+        self.assertTrue(layout.shape_of({'polygons':piece['polygons']}, (160,160))[0].equals(orphan))
+        branches = {tuple(review['outputs_rooms'][int(not b['components_by_output'][0])]): b
+                    for b in review['outcomes']}
         self.assertEqual(branches[1,]['state'], 'no_path_found')
         self.assertEqual(branches[1,]['reason'], 'no_divider_within_component')
         self.assertEqual(branches[1,]['blocked_rooms'], [1, 3])
@@ -137,13 +139,69 @@ class NativeSequencePlanTests(unittest.TestCase):
         with patch.object(planner, '_MAX_CONDITIONAL_CASES', 0):
             capped = run(targets, native)
         sample = capped['blockers'][0]['rejections']['samples'][0]
-        self.assertEqual(sample['conditional_detached'], {'outcomes': [], 'scope_limit': True})
+        review = sample['conditional_detached']
+        self.assertTrue(review['scope_limit'])
+        self.assertEqual((review['outcomes'], review['total_placements'], review['not_evaluated']), ([], '2', '2'))
         self.assertEqual((capped['steps'], capped['final']), (report['steps'], report['final']))
         with patch.object(planner, '_MAX_CONDITIONAL_CUTS', 0):
             capped = run(targets, native)
         branches = capped['blockers'][0]['rejections']['samples'][0]['conditional_detached']['outcomes']
         self.assertEqual([b['state'] for b in branches], ['limited', 'limited'])
         self.assertEqual((capped['steps'], capped['final']), ([], []))
+
+    def test_room_first_reviews_all_four_placements_for_two_same_room_islands(self):
+        hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)
+        bath, branch = box(0,16,12,20), box(12,16,20,20)
+        # Synthetic outlines matching the two reported floor-cell counts, not a device map.
+        islands = [box(0,28,148,36), box(0,44,136,52)]
+        targets = [bath, hall.union(branch), unary_union([living, *islands]), entry]
+        report = run(targets, {5: unary_union(targets)})
+        self.assertEqual((report['state'], report['steps'], report['final']), ('blocked', [], []))
+        review = report['blockers'][0]['rejections']['samples'][0]['conditional_detached']
+        self.assertEqual([(p['room'], p['cells'], p['px2']) for p in review['pieces']],
+                         [(3, 74, 1184), (3, 68, 1088)])
+        for p, outline in zip(review['pieces'], islands, strict=True):
+            self.assertTrue(layout.shape_of({'polygons':p['polygons']}, (160,160))[0].equals(outline))
+        first, second = (p['number'] for p in review['pieces'])
+        self.assertEqual((review['total_placements'], review['not_evaluated']), ('4', '0'))
+        self.assertEqual([p['components_by_output'] for p in review['outcomes']],
+                         [[[first, second], []], [[first], [second]], [[second], [first]], [[], [first, second]]])
+        self.assertEqual(sum(p['state']=='path_found' for p in review['outcomes']), 1)
+        self.assertEqual(report, run(targets, {5: unary_union(targets)}))
+
+    def test_room_first_keeps_inventory_beyond_the_placement_cap(self):
+        hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)
+        bath, branch = box(0,16,12,20), box(12,16,20,20)
+        islands = [box(x,28,x+4,32) for x in (0,8,16,24)]
+        targets = [bath, hall.union(branch), unary_union([living, *islands]), entry]
+        report = run(targets, {5: unary_union(targets)})
+        review = report['blockers'][0]['rejections']['samples'][0]['conditional_detached']
+        self.assertEqual(len(review['pieces']), 4)
+        self.assertEqual((review['total_placements'], review['not_evaluated']), ('16', '12'))
+        self.assertEqual([p['placement'] for p in review['outcomes']], ['1', '2', '15', '16'])
+        numbers = [p['number'] for p in review['pieces']]
+        self.assertTrue(all(sorted(sum(case['components_by_output'], []))==numbers for case in review['outcomes']))
+        self.assertEqual((report['steps'], report['final']), ([], []))
+        with patch.object(planner, 'MAX_POINTS', 0):
+            report = run(targets, {5: unary_union(targets)})
+        sample = report['blockers'][0]['rejections']['samples'][0]
+        self.assertTrue(sample['geometry_omitted'])
+        self.assertEqual([p['polygons'] for p in sample['conditional_detached']['pieces']], [[], [], [], []])
+
+    def test_unverified_mixed_piece_blocks_all_placements_but_keeps_inventory(self):
+        hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)
+        bath, branch = box(0,16,12,20), box(12,16,20,20)
+        first, second = box(0,28,148,36), box(0,44,136,52)
+        mixed_a, mixed_b = box(60,60,64,64), box(64,60,68,64)
+        targets = [bath, hall.union(branch), unary_union([living, first, second, mixed_a]), entry.union(mixed_b)]
+        report = run(targets, {5: unary_union(targets)})
+        sample = report['blockers'][0]['rejections']['samples'][0]
+        review = sample['conditional_detached']
+        self.assertEqual([p['cells'] for p in review['pieces']], [74, 68])
+        self.assertEqual(sample['detached']['status'], 'mixed_target_rooms')
+        self.assertEqual(review['blocked_components'], [sample['detached']['number']])
+        self.assertEqual((review['outcomes'], review['not_evaluated']), ([], '4'))
+        self.assertEqual((report['steps'], report['final']), ([], []))
 
     def test_joined_cut_uses_a_grid_checked_stroke_through_both_components(self):
         large, small = box(0,0,24,12), box(0,20,32,28)

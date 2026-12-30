@@ -969,7 +969,7 @@ test('sequence rejection review draws evidence and never invokes another request
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
 
-test('conditional room-first review keeps the intact island out of planned steps and makes no writes',async()=>{
+test('conditional room-first review keeps two intact islands out of planned steps and makes no writes',async()=>{
   const {e,calls}=draftEditor();e._bindRobot();
   const working=e.regions, report=recoveryFixture(e.testBuild), ref=report.recovery.references.published;
   ref.rooms.push({...ref.rooms[0],name:'Living room'});
@@ -977,11 +977,14 @@ test('conditional room-first review keeps the intact island out of planned steps
     segment:'N5',px2:32,rooms:[1,2,3],polygons:outline,checks:[{reason:'detached_owner_unresolved',count:1}],
     rejections:{omitted:0,samples:[{reason:'detached_owner_unresolved',alternative:'focus',focus_room:1,
       component:2,rooms:[1,2],stage:'rounded',stroke:[{x:4,y:0},{x:4,y:8}],rounded:[{x:4.1,y:0},{x:4.1,y:8}],
-      detached:{number:4,px2:8,polygons:clipped,outputs_rooms:[[1],[2]],status:'target_absent_from_outputs',rooms:[{room:3,px2:8}]},
-      conditional_detached:{grid_only:true,outcomes:[
-        {with_rooms:[1],state:'no_path_found',divides:[],blocked_rooms:[1,3],reason:'no_divider_within_component'},
-        {with_rooms:[2],state:'path_found',divides:[{outputs_rooms:[[2],[3]],grid_only:false}]},
-      ]},
+      conditional_detached:{grid_only:true,total_placements:'4',not_evaluated:'0',outputs_rooms:[[1],[2]],
+        pieces:[{number:4,room:3,cells:74,px2:1184,polygons:clipped},
+          {number:5,room:3,cells:68,px2:1088,polygons:outline}],outcomes:[
+          {placement:'1',components_by_output:[[4,5],[]],state:'no_path_found',divides:[],blocked_rooms:[1,3],reason:'no_divider_within_component'},
+          {placement:'2',components_by_output:[[4],[5]],state:'limited',divides:[]},
+          {placement:'3',components_by_output:[[5],[4]],state:'no_path_found',divides:[]},
+          {placement:'4',components_by_output:[[],[4,5]],state:'path_found',divides:[{outputs_rooms:[[2],[3]],grid_only:false}]},
+        ]},
     }]},
   }]};
   e._hass.callWS=async msg=>{calls.push(msg);return report;};
@@ -992,11 +995,18 @@ test('conditional room-first review keeps the intact island out of planned steps
   assert.match(choice.label,/N5.*Conditional room-first trial/);
   select.value=choice.value;select.onchange();
   const note=e.q('recovery-sequence-note').textContent;
-  assert.match(note,/Cut here: cyan.*Detached piece \(not cut; native assignment unknown\).*component 4/);
-  assert.match(note,/cell centres only.*1 of 2 placements.*No follow-on path found.*1 follow-on Divide/);
+  assert.match(note,/Cut here: cyan.*Detached pieces \(not cut; native assignment unknown\).*component 4.*74 cells.*component 5.*68 cells/);
+  assert.match(note,/cell centres only.*1 of 4 evaluated placements.*4 total; 0 not evaluated; 1 follow-on search\(es\) incomplete/);
+  assert.match(note,/Placement 2 .*C4; .*C5.*Placement 3 .*C5; .*C4.*1 follow-on Divide/);
   assert.match(note,/fresh native read-back.*intact piece.*Not counted as a proposed edit, Merge, or resolved room.*nothing was sent/);
   assert.equal(e.q('recovery-sequence-steps').children.length,0);
-  assert.ok(e.q('recovery-layers').children.some(n=>n.attributes.fill==='#fbbf24'));
+  const layers=e.q('recovery-layers');
+  assert.equal(layers.children.filter(n=>n.attributes.fill==='#fbbf24').length,2);
+  assert.deepEqual(layers.children.filter(n=>n.tag==='text'&&/^C[45]$/.test(n.textContent)).map(n=>n.textContent),['C4','C5']);
+  const review=ref.sequence.blockers[0].rejections.samples[0].conditional_detached;
+  Object.assign(review,{total_placements:'8',not_evaluated:'4'});
+  select.onchange();
+  assert.match(e.q('recovery-sequence-note').textContent,/8 total; 4 not evaluated.*All placements other than those listed below were not evaluated/);
   assert.equal(e.regions,working);
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
