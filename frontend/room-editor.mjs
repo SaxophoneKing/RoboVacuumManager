@@ -1137,6 +1137,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       rounding_moves_boundary:'Rounding moves the target boundary',
       no_joined_stroke:'No straight candidate spanned the two intended components',
       focus_room_not_separated:'The tested cut did not isolate the missing room on its own',
+      additional_detached_uncertainty:'Another detached component is unresolved; this review can model only one',
       detached_grid_outline_mismatch:'Detached floor is modeled at cell centres only; the saved outline still differs and no merge is proposed for this room',
       incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason);
     list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
@@ -1144,10 +1145,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
         checkName(reason)+(count>1?` (${count} ${reason==='no_straight_transition'?'components':'trials'})`:'')+
         (cell?` (grid row ${cell.row}, column ${cell.column})`:'')).join('; ')+
       (item.polygons.length?'.':'. Map overlay exceeds preview limits.')+
+      (item.rejections?.samples?.some(trial=>trial.conditional_detached)?' See Conditional room-first trial in Show on map.':'')+
       (item.rejections?.omitted?` ${item.rejections.omitted} rejected check(s) omitted from the map selector.`:'')));
     const selected=select.value||'';
     const inspections=blockers.flatMap(item=>(item.rejections?.samples||[]).map(trial=>({item,trial})));
-    const alternativeName=trial=>trial.alternative==='joined'?'Joined trial':trial.alternative==='focus'?'Room-first trial':'';
+    const alternativeName=trial=>trial.conditional_detached?'Conditional room-first trial':
+      trial.alternative==='joined'?'Joined trial':trial.alternative==='focus'?'Room-first trial':'';
     const choices=[option('','Saved target outlines'),
       ...(final.length?[option('final','Projected rooms (resolved only)')]:[]),
       ...steps.flatMap((step,i)=>step.lines.length?[option(`s${i}`,`Step ${i+1}: ${kind(step)} ${step.inputs.join(' + ')}`)]:[]),
@@ -1177,7 +1180,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
       let text=`${label}: ${checkName(trial.reason)}. Target rooms here: ${trial.rooms.map(room).join(' + ')}. `;
       if(trial.alternative==='joined')text+=`Joined trial with component ${trial.target_component}. `;
       if(trial.alternative==='focus')text+=`Room-first trial to isolate ${room(trial.focus_room)}. `;
-      if(trial.stroke){
+      if(trial.conditional_detached){
+        text+='Cut here: '+(trial.rounded?'cyan shows the rounded finite stroke; white dashes show the original.':
+          'white dashes show the finite stroke (unchanged at endpoint rounding).');
+      }else if(trial.stroke){
         text+='White dashes: attempted stroke.'+(trial.rounded?' Cyan: stroke after endpoint rounding; it may overlap the white line.':'')+
           (trial.stage==='rounded'?' Check reached the rounded-stroke stage.':' Rejected before endpoint rounding.');
       }else if(!trial.alternative){
@@ -1198,7 +1204,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         const why={stroke_crosses_piece:'the cut also crosses this piece',mixed_target_rooms:'the piece overlaps multiple saved target rooms',
           target_absent_from_outputs:'the piece is entirely in one saved target room that is absent from both candidate outputs',
           no_target_room:'the piece has no saved target room overlap',inexact_coverage:'one candidate output could not account for the entire piece'};
-        text+=` First blocking detached piece: component ${piece.number}, ${piece.px2} px²`+
+        text+=` ${trial.conditional_detached?'Detached piece (not cut; native assignment unknown)':'First blocking detached piece'}: component ${piece.number}, ${piece.px2} px²`+
           (piece.polygons.length?' (amber dashes)':'')+`; ${why[piece.status]}. `+
           (piece.rooms.length?`Saved overlap: ${piece.rooms.map(p=>`${room(p.room)} (${p.px2} px²)`).join(' + ')}. `:'')+
           `Candidate outputs: ${piece.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}.`;
@@ -1216,9 +1222,33 @@ class VacuumManagerRoomEditor extends HTMLElement {
           if(grid.marks.length<grid.mark_count)text+=` Showing ${grid.marks.length} of ${grid.mark_count} marked cells.`;
         }
       }
+      if(trial.conditional_detached){
+        const review=trial.conditional_detached;
+        if(review.scope_limit){
+          text+=' Conditional search limit reached; neither placement was evaluated.';
+        }else{
+          if(review.grid_only)text+=' Initial cut matches cell centres only, not the exact outline.';
+          const n=review.outcomes.filter(b=>b.state==='path_found').length;
+          const incomplete=review.outcomes.some(b=>b.state==='limited');
+          text+=` Modeled follow-on Divide path: ${n} of 2 placements${incomplete?' (search incomplete)':''}.`;
+          for(const b of review.outcomes){
+            text+=` If the whole piece stays with ${b.with_rooms.map(room).join(' + ')}: `;
+            if(b.state==='path_found'){
+              text+=`${b.divides.length} follow-on Divide(s) to produce single-target fragments. `+
+                b.divides.map(d=>`${d.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}${d.grid_only?' (cell centres only)':''}`).join('; ')+'.';
+            }else{
+              text+=(b.state==='limited'?'Search limit reached':'No follow-on path found in the model')+
+                (b.blocked_rooms?.length?` for ${b.blocked_rooms.map(room).join(' + ')}`:'')+
+                (b.reason?` (${checkName(b.reason)})`:'')+'.';
+            }
+          }
+        }
+        text+=' A fresh native read-back would have to verify the cut and identify the output holding the intact piece. '+
+          'Not counted as a proposed edit, Merge, or resolved room.';
+      }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
         (trial.geometry_unavailable?' Some geometry could not be drawn.':'')+' Diagnostic only; nothing was sent.';
-      this.q('recovery-map').setAttribute('aria-label',`Target outlines and rejected-cut diagnostics for ${label}`);
+      this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${trial.conditional_detached?'conditional room-first trial':'rejected-cut diagnostics'} for ${label}`);
       return {rejection:trial};
     }
     const blocker=blockers[Number(select.value.slice(1))];
