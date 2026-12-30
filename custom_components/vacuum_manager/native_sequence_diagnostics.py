@@ -1,0 +1,94 @@
+"""Render bounded rejection evidence after the read-only sequence search."""
+from shapely import get_num_coordinates, intersection
+from shapely.errors import ShapelyError
+
+from .native_boundary_plan import _preview_lines
+from .native_finite_cut import _crossed_floor, _same_floor
+from .room_coverage import _join, _polygons
+from .room_layout import shape_rings
+from .space_plan import GRID
+
+MAX_SAMPLES_PER_BLOCKER = 8
+MAX_SAMPLES = 48
+MAX_POINTS = 9_600
+
+
+def _ownership(sides, owners, groups):
+    """Separate wrong-side floor from a partition with no known side assignment."""
+    parts = {k: [_join(list(_polygons(intersection(shape, side, grid_size=GRID))))
+                 for side in sides] for k, shape in owners.items()}
+    # The sides are interchangeable. Compare both orientations against the
+    # known partition (or the only possible two-room partition). Don't invent
+    # a best-owner assignment when a multi-room stroke doesn't partition it.
+    if groups is None and len(owners) == 2:
+        groups = [[k] for k in owners]
+    if groups:
+        assignments = {k: n for n, group in enumerate(groups) for k in group}
+        mismatch = [sum(parts[k][1 ^ side ^ flip].area for k, side in assignments.items()) for flip in (0, 1)]
+        if abs(mismatch[0]-mismatch[1]) > GRID**2:
+            flip = int(mismatch[1] < mismatch[0])
+            patches = []
+            for k, side in assignments.items():
+                i = 1 ^ side ^ flip
+                if parts[k][i].area:
+                    patches.append((k, i, parts[k][i]))
+            return 'wrong_side', patches
+    return 'split_rooms', [(k, i, patch) for k, halves in parts.items() if all(p.area > 0 for p in halves)
+                           for i, patch in enumerate(halves)]
+
+
+def rejection_samples(samples, total, budget):
+    """Serialize evidence separately from acceptance and the plan-overlay budget."""
+    def overlay(geom, kind, row):
+        points = get_num_coordinates(geom)
+        if not points:
+            return []
+        if points <= budget['points']:
+            result = shape_rings(geom) if kind == 'polygon' else _preview_lines(geom)
+            if result:
+                budget['points'] -= points
+                return result
+        row['geometry_omitted'] = True
+        return []
+
+    rows = []
+    for sample in samples[:budget['samples']]:
+        row = {'reason': sample['reason'], 'component': sample['component'], 'rooms': sample['rooms']}
+        rows.append(row)
+        if 'stroke' in sample:
+            trace = sample['trace']
+            row.update(stroke=_preview_lines(sample['stroke'])[0], stage=trace['stage'])
+            if trace['stage'] == 'rounded' and trace['endpoints'] != row['stroke']:
+                row['rounded'] = trace['endpoints']
+            if trace.get('cell'):
+                row['cell'] = trace['cell']
+        try:
+            if 'component_shape' in sample:
+                row['component_polygons'] = overlay(sample['component_shape'], 'polygon', row)
+            if 'detached' in sample:
+                status, shape, owners, groups, number = sample['detached']
+                if status is None:
+                    if not owners:
+                        status = 'no_target_room'
+                    elif len(owners) > 1:
+                        status = 'mixed_target_rooms'
+                    else:
+                        key, covered = next(iter(owners.items()))
+                        status = ('target_absent_from_outputs' if all(key not in group for group in groups)
+                                  and _same_floor(shape, covered) else 'inexact_coverage')
+                row['detached'] = {'number': number, 'status': status, 'px2': round(shape.area, 3),
+                                   'rooms': [{'room': k+1, 'px2': round(part.area, 3)} for k, part in owners.items()],
+                                   'outputs_rooms': [sorted(k+1 for k in group) for group in groups],
+                                   'polygons': overlay(shape, 'polygon', row)}
+            if 'crossing' in sample:
+                shape, line = sample['crossing']
+                row['crossings'] = overlay(_crossed_floor(shape, line), 'lines', row)
+            if (detail := sample.get('side_detail')):
+                status, patches = _ownership(detail['sides'], sample['owners'], detail['groups'])
+                row['ownership'] = {'status': status, 'patches': [
+                    {'room': k+1, 'side': i+1, 'px2': round(geom.area, 3),
+                     'polygons': overlay(geom, 'polygon', row)} for k, i, geom in patches]}
+        except ShapelyError:
+            row['geometry_unavailable'] = True
+    budget['samples'] -= len(rows)
+    return {'samples': rows, 'omitted': total-len(rows)}

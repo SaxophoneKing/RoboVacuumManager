@@ -199,7 +199,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
                     <label for="recovery-sequence-overlay">Show on map</label>
                     <select id="recovery-sequence-overlay" aria-describedby="recovery-sequence-note"></select>
                   </div>
-                  <p id="recovery-sequence-note" class="muted"></p>
+                  <p id="recovery-sequence-note" class="muted" aria-live="polite"></p>
                 </details>
                 <svg id="recovery-map" role="img" aria-label="Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot" viewBox="0 0 1 1">
                   <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
@@ -1056,6 +1056,25 @@ class VacuumManagerRoomEditor extends HTMLElement {
       layers.append(this._surfaceLine(line,'#202020',6,false),
         this._surfaceLine(line,overlay.step.kind==='divide'?'#58e9ff':'#ffd464',3,false));
     }
+    if(overlay?.rejection){
+      const trial=overlay.rejection;
+      const detached=trial.detached?.polygons;
+      if(trial.component_polygons?.length){
+        const component=this._path(trial.component_polygons,'#ff8a33','.28',false);
+        component.setAttribute('stroke-dasharray','7 4');layers.append(component);
+      }
+      for(const patch of trial.ownership?.patches||[]){
+        if(patch.polygons.length)layers.append(this._path(patch.polygons,trial.ownership.status==='split_rooms'&&patch.side===2?
+          '#a78bfa':'#e879f9','.67',false));
+      }
+      if(detached?.length){
+        const piece=this._path(detached,'#fbbf24','.43',false);
+        piece.setAttribute('stroke-dasharray','7 4');layers.append(piece);
+      }
+      if(trial.stroke)layers.append(this._surfaceLine(trial.stroke,'#202020',6,false),this._surfaceLine(trial.stroke,'#fff',3,true));
+      if(trial.rounded)layers.append(this._surfaceLine(trial.rounded,'#67e8f9',2,false));
+      for(const line of trial.crossings||[])layers.append(this._surfaceLine(line,'#fb535c',4,false));
+    }
     layers.append(...labels);
     this._updateRepairSaveControls();
   }
@@ -1097,20 +1116,25 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (step.lines.length?'.':'. Map overlay exceeds preview limits.')));
     this.q('recovery-sequence-blocks-title').hidden=!blockers.length;
     const blockerName=item=>item.segment||'Unsegmented floor';
+    const checkName=reason=>({no_shared_edge_to_primary:'No shared edge connects this fragment to the largest fragment',
+      crosses_area:'The tested cut would cross a target room',
+      no_straight_transition:'No straight target transition was found',
+      rounding_moves_boundary:'Rounding moves the target boundary',
+      incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason);
     list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
       `${item.rooms.map(room).join(' + ')||'no target room'}. `+item.checks.map(({reason,count,cell})=>
-        ({no_shared_edge_to_primary:'No shared edge connects this fragment to the largest fragment',
-          crosses_area:'The tested cut would cross a target room',
-          no_straight_transition:'No straight target transition was found in this segment',
-          rounding_moves_boundary:'Rounding moves the target boundary',
-          incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason)+
-          (count>1?` (${count} trials)`:'')+(cell?` (grid row ${cell.row}, column ${cell.column})`:'')).join('; ')+
-      (item.polygons.length?'.':'. Map overlay exceeds preview limits.')));
+        checkName(reason)+(count>1?` (${count} ${reason==='no_straight_transition'?'components':'trials'})`:'')+
+        (cell?` (grid row ${cell.row}, column ${cell.column})`:'')).join('; ')+
+      (item.polygons.length?'.':'. Map overlay exceeds preview limits.')+
+      (item.rejections?.omitted?` ${item.rejections.omitted} rejected check(s) omitted from the map selector.`:'')));
     const selected=select.value||'';
+    const inspections=blockers.flatMap(item=>(item.rejections?.samples||[]).map(trial=>({item,trial})));
     const choices=[option('','Saved target outlines'),
       ...(final.length?[option('final','Projected rooms (resolved only)')]:[]),
       ...steps.flatMap((step,i)=>step.lines.length?[option(`s${i}`,`Step ${i+1}: ${kind(step)} ${step.inputs.join(' + ')}`)]:[]),
-      ...blockers.flatMap((item,i)=>item.polygons.length?[option(`b${i}`,`Unresolved: ${blockerName(item)}`)]:[])];
+      ...blockers.flatMap((item,i)=>item.polygons.length?[option(`b${i}`,`Unresolved: ${blockerName(item)}`)]:[]),
+      ...inspections.map(({item,trial},i)=>option(`r${i}`,
+        `${blockerName(item)} — ${trial.stroke?'Rejected cut':'No cut'} · component ${trial.component} · ${checkName(trial.reason)} [${i+1}]`))];
     select.replaceChildren(...choices);
     select.value=choices.some(choice=>choice.value===selected)?selected:'';
     this.q('recovery-sequence-options').hidden=choices.length===1;
@@ -1127,6 +1151,41 @@ class VacuumManagerRoomEditor extends HTMLElement {
       note.textContent=step.kind==='divide'?'Cyan: proposed finite divide stroke.':'Gold: shared edge to remove in the simulated merge.';
       this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${kind(step).toLowerCase()} step ${Number(select.value.slice(1))+1}`);
       return {step};
+    }
+    if(select.value.startsWith('r')){
+      const {item,trial}=inspections[Number(select.value.slice(1))];
+      const label=`${blockerName(item)}, component ${trial.component}`;
+      let text=`${label}: ${checkName(trial.reason)}. Target rooms here: ${trial.rooms.map(room).join(' + ')}. `;
+      if(trial.stroke){
+        text+='White dashes: attempted stroke.'+(trial.rounded?' Cyan: stroke after endpoint rounding; it may overlap the white line.':'')+
+          (trial.stage==='rounded'?' Check reached the rounded-stroke stage.':' Rejected before endpoint rounding.');
+      }else{
+        text+='No stroke was generated for this component; '+(trial.component_polygons?.length?'orange outlines the floor examined.':'the floor outline is not shown.');
+      }
+      if(trial.crossings?.length)text+=' Red: part of the stroke crossing other floor.';
+      if(trial.cell)text+=` Grid row ${trial.cell.row}, column ${trial.cell.column}.`;
+      if(trial.ownership){
+        const {status,patches}=trial.ownership;
+        if(patches.length){
+          text+=status==='wrong_side'?' Magenta: wrong-side floor under the least-mismatch alignment to the saved target.':
+            ' Magenta and lavender: floor from the same target room on opposite sides; no output owner was inferred.';
+          text+=' '+patches.map(p=>`${room(p.room)}: ${p.px2} px² (modeled side ${p.side})`).join('; ')+'.';
+        }else{text+=' No wrong-side patch could be isolated for this check.';}
+      }
+      if(trial.detached){
+        const piece=trial.detached;
+        const why={stroke_crosses_piece:'the cut also crosses this piece',mixed_target_rooms:'the piece overlaps multiple saved target rooms',
+          target_absent_from_outputs:'the piece is entirely in one saved target room that is absent from both candidate outputs',
+          no_target_room:'the piece has no saved target room overlap',inexact_coverage:'one candidate output could not account for the entire piece'};
+        text+=` First blocking detached piece: component ${piece.number}, ${piece.px2} px²`+
+          (piece.polygons.length?' (amber dashes)':'')+`; ${why[piece.status]}. `+
+          (piece.rooms.length?`Saved overlap: ${piece.rooms.map(p=>`${room(p.room)} (${p.px2} px²)`).join(' + ')}. `:'')+
+          `Candidate outputs: ${piece.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}.`;
+      }
+      note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
+        (trial.geometry_unavailable?' Some geometry could not be drawn.':'')+' Diagnostic only; nothing was sent.';
+      this.q('recovery-map').setAttribute('aria-label',`Target outlines and rejected-cut diagnostics for ${label}`);
+      return {rejection:trial};
     }
     const blocker=blockers[Number(select.value.slice(1))];
     note.textContent='Orange: the selected unresolved floor. The highlight is not an ownership assignment.';
