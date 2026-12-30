@@ -873,7 +873,7 @@ test('read-only sequence shows divides, merge primary and blockers, and numbers 
   refs.published.sequence={state:'partial',target_count:3,divide_order:'smallest_valid_first',steps:[
     {kind:'divide',inputs:['N6'],outputs:['P1a','P1b'],outputs_rooms:[[1],[3]],grid_only:true,
       detached_pieces:1,cut_piece_counts:[1,2],affected_floor_cells:2,lookahead_reordered:true,
-      grid_detached:[{component:2,room:1,cells:2,other_px2:4}],endpoints_mm:[[100,200],[100,300]],lines:[[{x:4,y:0},{x:4,y:6}]]},
+      grid_detached:[{component:2,room:1,cells:2,other_px2:4}],checked_components:2,endpoints_mm:[[100,200],[100,300]],lines:[[{x:4,y:0},{x:4,y:6}]]},
     {kind:'merge',inputs:['N3','P1a'],outputs:['P2'],outputs_rooms:[[1]],primary:'N3',lines:[[{x:3,y:0},{x:3,y:6}]]}],
     blockers:[{segment:null,px2:4,rooms:[2],polygons:outline,checks:[{reason:'unsegmented',count:1}]}],
     final:[{room:1,ref:'P2',primary:'N3'},{room:3,ref:'P1b',primary:'P1b'}]};
@@ -887,6 +887,7 @@ test('read-only sequence shows divides, merge primary and blockers, and numbers 
   assert.match(steps[0],/Divide N6.*P1a \(1\. Kitchen\).*cell-centre match only.*detached piece.*1 \+ 2 cut pieces/);
   assert.match(steps[0],/2 native floor cells.*blocked a follow-on divide.*component 2: all 2 native cell centres/);
   assert.match(e.q('recovery-sequence-summary').textContent,/smaller output by native floor-cell count/);
+  assert.match(steps[0],/one stroke across 2 components/);
   assert.match(steps[1],/Merge N3 \+ P1a.*largest starting fragment N3/);
   assert.match(e.q('recovery-sequence-blocks').children[0].textContent,/Unsegmented floor.*2\. Hall.*no current Roborock segment ID/);
   details.open=true;details.ontoggle();
@@ -919,10 +920,13 @@ test('sequence rejection review draws evidence and never invokes another request
       {...sample,reason:'detached_owner_unresolved',detached:{...detached,status:'target_absent_from_outputs',rooms:[{room:3,px2:8}]}},
       {...sample,reason:'detached_owner_unresolved',geometry_omitted:true,detached:{...detached,status:'mixed_target_rooms',
         polygons:[],rooms:[{room:1,px2:3},{room:3,px2:5}],largest_overlap_absent_room:3,
-        cell_centres:{total:2,ambiguous:1,rooms:[{room:1,count:0},{room:3,count:1}]}}},
+        cell_centres:{total:2,ambiguous:1,rooms:[{room:1,count:0},{room:3,count:1}]},
+        cell_marks:{cell_size:4,mark_count:3,marks:[{x:4,y:0,kind:'minority',room:3},{x:8,y:0,kind:'ambiguous'}]}}},
     ]}},
     {...segment,segment:'N6',checks:[{reason:'no_straight_transition',count:1}],rejections:{omitted:0,samples:[
       {reason:'no_straight_transition',component:2,rooms:[1,2],component_polygons:clipped},
+      {...sample,reason:'joined_sides_conflict',alternative:'joined',target_component:2},
+      {...sample,reason:'focus_room_not_separated',alternative:'focus',focus_room:3},
     ]}},
   ]};
   refs.published.rooms.push({...refs.published.rooms[0],name:'Hallway'});
@@ -945,11 +949,19 @@ test('sequence rejection review draws evidence and never invokes another request
   assert.match(note.textContent,/First blocking detached piece.*entirely in one.*absent from both.*Hallway \(8 px²\).*Kitchen \/ 2\. Dining/);
   assert.ok(layers.children.some(n=>n.attributes.fill==='#fbbf24'&&n.attributes['stroke-dasharray']==='7 4'));
   select.value='r2';select.onchange();
-  assert.match(note.textContent,/overlaps multiple saved target rooms.*largest saved overlap, 3\. Hallway, is absent.*Kitchen \(0\).*Hallway \(1\).*1 ambiguous.*Some geometry exceeds overlay limits/);
+  assert.match(note.textContent,/overlaps multiple saved target rooms.*largest saved overlap, 3\. Hallway, is absent.*Kitchen \(0\).*Hallway \(1\).*1 ambiguous.*Lime squares.*Orange squares.*Showing 2 of 3.*Some geometry exceeds overlay limits/);
   assert.equal(layers.children.some(n=>n.attributes.fill==='#fbbf24'),false);
+  assert.ok(layers.children.some(n=>n.tag==='rect'&&n.attributes.fill==='#a3e635'&&n.attributes.x==='4'));
+  assert.ok(layers.children.some(n=>n.tag==='rect'&&n.attributes.fill==='#f97316'));
   select.value='r3';select.onchange();
   assert.match(note.textContent,/No stroke was generated.*orange outlines the floor.*nothing was sent/);
   assert.equal(layers.children.some(n=>n.tag==='polyline'),false);
+  assert.match(select.children.find(o=>o.value==='r4').label,/N6.*Joined trial/);
+  select.value='r4';select.onchange();
+  assert.match(note.textContent,/Joined trial with component 2.*nothing was sent/);
+  assert.match(select.children.find(o=>o.value==='r5').label,/N6.*Room-first trial/);
+  select.value='r5';select.onchange();
+  assert.match(note.textContent,/Room-first trial to isolate 3\. Hallway.*nothing was sent/);
   const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
   assert.equal(select.value,'');
   assert.equal(note.textContent,'');

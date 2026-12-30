@@ -5,19 +5,25 @@ fragment references are never usable native IDs, even when a merge has a primary
 """
 from collections import Counter
 from dataclasses import dataclass
-from math import ceil, floor as floor_index
+from itertools import chain, zip_longest
+from math import ceil, floor as floor_index, hypot
 
 import numpy as np
 
 from shapely import contains_xy, difference, get_num_coordinates, intersection, intersects_xy, union_all
 from shapely.errors import ShapelyError
+from shapely.geometry import LineString
+from shapely.ops import linemerge
 from shapely.strtree import STRtree
 
-from .native_boundary_plan import MAX_GRID_PER_CUT, MAX_STEPS, _preview_lines
+from .native_boundary_plan import MAX_GRID_PER_CUT, MAX_STEPS, _lines, _preview_lines
 from .native_finite_cut import (
-    _covers_core_once, _crossed_floor, _robot_endpoints_mm, _same_floor, assess_stroke, finite_strokes,
+    _covers_core_once, _crossed_floor, _robot_endpoints_mm, _rounded_stroke, _same_floor, assess_joined_stroke, assess_stroke,
+    finite_strokes, start_stroke_trace,
 )
-from .native_sequence_diagnostics import MAX_POINTS, MAX_SAMPLES, MAX_SAMPLES_PER_BLOCKER, rejection_samples
+from .native_sequence_diagnostics import (
+    MAX_POINTS, MAX_SAMPLES, MAX_SAMPLES_PER_BLOCKER, largest_overlap, rejection_samples,
+)
 from .room_coverage import _join, _polygons
 from .room_layout import MAX_VERTICES, shape_of, shape_rings
 from .space_plan import GRID
@@ -32,6 +38,8 @@ _MAX_CELL_GRID = 1_500_000
 _MAX_LOOKAHEAD_TRIALS = 48
 _MAX_LOOKAHEAD_GRID = 250_000
 _MAX_LOOKAHEAD_CHOICES = 4
+_MAX_ALTERNATIVES = 12
+_MAX_MARKS_PER_KIND = 12
 
 
 def _intersect(a, b):
@@ -62,6 +70,8 @@ class _Divide:
     counts: list
     floor_cells: int | None
     grid_detached: list
+    checked_components: int = 1
+    focus_room: int | None = None
 
     @property
     def priority(self):
@@ -90,20 +100,77 @@ def _detached_centres(shape, owners, frame, budget):
     active = intersects_xy(shape, *xy)
     x, y = (coord[active] for coord in xy)
     hits = np.zeros(len(x), dtype=np.int32)
+    labels = np.full(len(x), -1, dtype=np.int32)
     counts = {}
     for key, part in owners.items():
         mask = contains_xy(part, x, y)
+        labels[mask] = key
         hits += mask
         counts[key] = int(mask.sum())
-    return {'total': len(x), 'ambiguous': int(((hits != 1) | ~contains_xy(shape, x, y)).sum()), 'counts': counts}
+    uncertain = (hits != 1) | ~contains_xy(shape, x, y)
+    labels[uncertain] = -1
+    certain = Counter(map(int, labels[~uncertain]))
+    ranked = certain.most_common(2)
+    dominant = ranked[0][0] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else None
+    minority = ~uncertain & (labels != dominant) if dominant is not None else ~uncertain
+    pitch = frame[4]
+    marks = []
+    for kind, mask in (('minority', minority), ('ambiguous', uncertain)):
+        for n in np.flatnonzero(mask)[:_MAX_MARKS_PER_KIND]:
+            mark = {'x': float(x[n] - pitch/2), 'y': float(y[n] - pitch/2), 'kind': kind}
+            if kind == 'minority':
+                mark['room'] = int(labels[n])+1
+            marks.append(mark)
+    return {'total': len(x), 'ambiguous': int(uncertain.sum()), 'counts': counts, 'marks': marks,
+            'cell_size': pitch, 'mark_count': int(minority.sum() + uncertain.sum())}
+
+
+def _seam_chords(owners, focus=None):
+    """Propose finite endpoint chords; a chord is not evidence of a straight boundary."""
+    keys = list(owners)
+    lines = []
+    for i, key in enumerate(keys):
+        for other in keys[i+1:]:
+            if focus is not None and focus not in (key, other):
+                continue
+            spans = list(_lines(_edge(owners[key], owners[other])))
+            if len(spans) > 1:
+                spans = list(_lines(linemerge(spans)))
+            for line in spans:
+                a, b = line.coords[0], line.coords[-1]
+                if a != b:
+                    lines.append(LineString(sorted((a, b))))
+    return sorted(lines, key=lambda line: (-line.length, tuple(line.coords)))[:_MAX_ALTERNATIVES]
+
+
+def _join_along(stroke, first, second):
+    """Extend a trial axis only far enough to cover the two intended components."""
+    (x, y), (u, v) = stroke.coords
+    length = hypot(u-x, v-y)
+    dx, dy = (u-x)/length, (v-y)/length
+
+    def along(px, py):
+        return (px-x)*dx+(py-y)*dy
+
+    def point(t):
+        return x+t*dx, y+t*dy
+
+    limits = [along(px, py) for shape in (first, second)
+              for px in shape.bounds[::2] for py in shape.bounds[1::2]]
+    probe = LineString([point(min(limits)-1), point(max(limits)+1)])
+    pieces = [list(_lines(_crossed_floor(shape, probe))) for shape in (first, second)]
+    if not all(pieces):
+        return None
+    values = [along(px, py) for spans in pieces for line in spans for px, py in line.coords]
+    return LineString(sorted([point(min(values)), point(max(values))]))
 
 
 def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
-    """Split one connected component; account for any untouched pieces explicitly."""
+    """Verify local cuts and a bounded set of alternatives on the full native input."""
     if not budget['cuts'] or len(fragment.parts) > _MAX_ROOMS_PER_DIVIDE:
         budget['limited'] = True
         return [], [{'reason': 'search_limit', 'count': 1}], []
-    rejected, cells, samples, candidates, centre_cache = Counter(), {}, [], {}, {}
+    rejected, cells, samples, alternatives, candidates, centre_cache = Counter(), {}, [], [], {}, {}
     shape = fragment.shape
     components = sorted(_polygons(shape), key=lambda s: (-s.area, s.bounds))
     if len(components) > _MAX_COMPONENTS:
@@ -111,116 +178,216 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False):
         return [], [{'reason': 'component_search_limit', 'count': 1}], []
     local = [lookup(part) for part in components] if len(components) > 1 else [fragment.parts]
     outside = difference(floor, shape, grid_size=GRID)
+    focus_requests, joined_requests = set(), {}
 
     def reject(reason, component, component_owners, stroke=None, trace=None, **detail):
         rejected[reason] += 1
         if trace and trace.get('cell'):
             cells.setdefault(reason, trace['cell'])
-        if not first_only and len(samples) < MAX_SAMPLES_PER_BLOCKER:
-            samples.append({'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
+        evidence = alternatives if detail.get('alternative') else samples
+        cap = min(2, MAX_SAMPLES_PER_BLOCKER//2) if evidence is alternatives else MAX_SAMPLES_PER_BLOCKER
+        if not first_only and len(evidence) < cap:
+            evidence.append({'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
                             **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail})
 
-    trial_left = _MAX_TRIALS_PER_FRAGMENT
-    for i, (core, owners) in enumerate(zip(components, local, strict=True)):
-        if len(owners) < 2:
-            continue
-        strokes = list(finite_strokes(owners))
-        if not strokes:
-            reject('no_straight_transition', i+1, owners, component_shape=core)
-        for stroke, _ in strokes:
-            if not trial_left or not budget['cuts']:
+    def trials():
+        local_left = _MAX_TRIALS_PER_FRAGMENT
+        for i, (core, owners) in enumerate(zip(components, local, strict=True)):
+            if len(owners) < 2:
+                continue
+            strokes = iter(finite_strokes(owners))
+            first = next(strokes, None)
+            if first is None:
+                reject('no_straight_transition', i+1, owners, component_shape=core)
+                continue
+            for stroke, _ in chain((first,), strokes):
+                if not local_left:
+                    budget['limited'] = True
+                    rejected['search_limit'] += 1
+                    break
+                local_left -= 1
+                yield i, stroke, 'local', None, None
+
+        if not _MAX_ALTERNATIVES:
+            return
+
+        def focus_trials():
+            for i, focus in sorted(focus_requests, key=lambda item: (local[item[0]][item[1]].area, item)):
+                used = set()
+                pairs = ({focus: local[i][focus], key: part} for key, part in local[i].items() if key != focus)
+                straight = (line for pair in pairs for line, _ in finite_strokes(pair))
+                for stroke in chain(_seam_chords(local[i], focus), straight):
+                    key = tuple(stroke.coords)
+                    if key not in used:
+                        used.add(key)
+                        yield i, stroke, 'focus', focus, None
+
+        def joined_trials():
+            used = set()
+            for (i, j), seeds in joined_requests.items():
+                spans_both = False
+                for seed in chain(seeds, _seam_chords(local[j])):
+                    stroke = _join_along(seed, components[i], components[j])
+                    if stroke is None:
+                        continue
+                    spans_both = True
+                    key = tuple(round(float(t), 6) for point in stroke.coords for t in point)
+                    if key not in used:
+                        used.add(key)
+                        yield i, stroke, 'joined', None, j
+                if not spans_both:
+                    reject('no_joined_stroke', i+1, local[i], alternative='joined', target_component=j+1)
+
+        for n, pair in enumerate(zip_longest(focus_trials(), joined_trials())):
+            if n == _MAX_ALTERNATIVES//2:
                 budget['limited'] = True
                 rejected['search_limit'] += 1
                 break
-            budget['cuts'] -= 1
-            trial_left -= 1
-            detail = {} if not first_only and len(samples) < MAX_SAMPLES_PER_BLOCKER else None
+            yield from (trial for trial in pair if trial is not None)
+
+    for i, stroke, kind, focus, target in trials():
+        if not budget['cuts']:
+            budget['limited'] = True
+            rejected['search_limit'] += 1
+            break
+        budget['cuts'] -= 1
+        core, owners = components[i], local[i]
+        has_sample_space = (len(samples) < MAX_SAMPLES_PER_BLOCKER if kind == 'local'
+                            else len(alternatives) < min(2, MAX_SAMPLES_PER_BLOCKER//2))
+        detail = {} if not first_only and has_sample_space else None
+        checked = [i]
+        checked_owners = owners
+        if kind == 'joined':
+            trace = start_stroke_trace(stroke)
+            outcome = assess_joined_stroke(components, local, tuple(owners), stroke, frame, budget, trace,
+                                           outside=outside, allow_grid_preview=True)
+            if outcome is not None:
+                pieces, groups, rounded, checked = outcome
+                checked_owners = {k: _union(local[j][k] for j in checked) for k in owners}
+                outcome = pieces, groups, rounded
+        else:
             outcome, trace = assess_stroke(core, owners, stroke, frame, budget, allow_grid_preview=True,
                                            rejected_sides=detail)
-            if outcome is None:
-                if any(trace.get(key, {}).get('reason') == 'grid_limit'
-                       for key in ('published_grid_comparison', 'grid_comparison')):
-                    budget['limited'] = True
-                reject(trace['reason'], i+1, owners, stroke, trace, side_detail=detail, owners=owners)
+
+        def fail(reason, **evidence):
+            reject(reason, i+1, owners, stroke, trace, **evidence,
+                   **({'alternative': kind, 'focus_room': focus+1 if focus is not None else None,
+                       'target_component': target+1 if target is not None else None} if kind != 'local' else {}))
+        if outcome is None:
+            if any(trace.get(key, {}).get('reason') == 'grid_limit'
+                   for key in ('published_grid_comparison', 'grid_comparison')):
+                budget['limited'] = True
+            extra = {}
+            if trace['reason'] == 'joined_crosses_outside_segment':
+                rounded = _rounded_stroke(stroke, frame)
+                extra['crossing'] = (outside, stroke if _crossed_floor(outside, stroke).length > GRID else rounded)
+            fail(trace['reason'], side_detail=detail, owners=owners, **extra)
+            continue
+        pieces, groups, rounded = outcome
+        groups = [list(group) for group in groups]
+        checked = set(checked)
+        if kind == 'joined' and (i not in checked or target not in checked):
+            fail('joined_not_multiple_components')
+            continue
+        remainder = None
+        if focus is not None:
+            if [focus] not in groups:
+                fail('focus_room_not_separated')
                 continue
-            pieces, groups, rounded = outcome
-            lines = (stroke, rounded)
-            crossing = next((line for line in lines if _crossed_floor(outside, line).length > GRID), None)
+            remainder = 1-groups.index([focus])
+        lines = (stroke, rounded)
+        crossing = next((line for line in lines if _crossed_floor(outside, line).length > GRID), None)
+        if crossing is not None:
+            fail('stroke_crosses_outside_segment', crossing=(outside, crossing))
+            continue
+        carry = [{}, {}]
+        grid_detached = []
+        for j, shape_part in enumerate(components):
+            if j in checked:
+                continue
+            keys = local[j]
+            crossing = next((line for line in lines if _crossed_floor(shape_part, line).length > GRID), None)
             if crossing is not None:
-                reject('stroke_crosses_outside_segment', i+1, owners, stroke, trace, crossing=(outside, crossing))
+                fail('stroke_touches_detached', crossing=(shape_part, crossing),
+                       detached=('stroke_crosses_piece', shape_part, keys, groups, j+1, None))
+                break
+            covered = bool(keys) and _same_floor(shape_part, _union(keys.values()))
+            possible = [k for k, group in enumerate(groups) if covered and set(keys) <= set(group)]
+            # An anchored remainder can keep an untouched component whole when
+            # it shares an already checked remainder owner and contains no floor
+            # of the isolated room. Never attach an unlinked piece by proximity.
+            link = set(keys).intersection(groups[remainder]) if remainder is not None else set()
+            centres = None
+            if not possible and keys and len(keys) <= _MAX_ROOMS_PER_DIVIDE:
+                if j not in centre_cache:
+                    centre_cache[j] = _detached_centres(shape_part, keys, frame, budget)
+                centres = centre_cache[j]
+                if (focus is not None and covered and focus not in keys and centres and not centres['ambiguous']
+                        and any(centres['counts'][k] > 0 for k in link)):
+                    possible = [remainder]
+                # Only project a mixed island whole if it belongs to a single
+                # terminal room on the native cell grid. Never use a majority,
+                # move it across a centre tie, or drop an absent target.
+                if (focus is None and covered and set(keys) <= set(groups[0] + groups[1])
+                        and centres and centres['total'] and not centres['ambiguous']):
+                    possible = [k for k, group in enumerate(groups) if len(group) == 1
+                                and centres['counts'].get(group[0]) == centres['total']]
+                    if possible:
+                        owner = groups[possible[0]][0]
+                        grid_detached.append({'component': j+1, 'room': owner+1, 'cells': centres['total'],
+                                              'other_px2': round(sum(part.area for key, part in keys.items()
+                                                                     if key != owner), 3)})
+                        keys = {owner: shape_part}
+            if len(possible) != 1:
+                if kind == 'local' and covered and centres and not centres['ambiguous']:
+                    largest = largest_overlap(keys)
+                    assigned = set(groups[0] + groups[1])
+                    if (largest is not None and largest not in assigned and centres['counts'][largest]
+                            and any(centres['counts'][k] > 0 for k in set(keys).intersection(assigned))):
+                        focus_requests.add((j, largest))
+                    if len(keys) == 2 and set(keys) == set(owners) and all(centres['counts'].values()):
+                        joined_requests.setdefault((i, j), []).append(stroke)
+                fail('detached_owner_unresolved',
+                       detached=(None, shape_part, keys, groups, j+1, centres))
+                break
+            side = carry[possible[0]]
+            for key, part in keys.items():
+                side.setdefault(key, []).append(part)
+        else:
+            if remainder is not None:
+                groups[remainder] = sorted(set(groups[remainder]).union(carry[remainder]))
+            if set(groups[0]).intersection(groups[1]) or set(groups[0] + groups[1]) != set(fragment.parts):
+                fail('crosses_area')
                 continue
-            carry = [{}, {}]
-            grid_detached = []
-            for j, shape_part in enumerate(components):
-                if j == i:
-                    continue
-                keys = local[j]
-                crossing = next((line for line in lines if _crossed_floor(shape_part, line).length > GRID), None)
-                if crossing is not None:
-                    reject('stroke_touches_detached', i+1, owners, stroke, trace, crossing=(shape_part, crossing),
-                           detached=('stroke_crosses_piece', shape_part, keys, groups, j+1, None))
-                    break
-                covered = bool(keys) and _same_floor(shape_part, _union(keys.values()))
-                possible = [k for k, group in enumerate(groups) if covered and set(keys) <= set(group)]
-                centres = None
-                if not possible and keys and len(keys) <= _MAX_ROOMS_PER_DIVIDE:
-                    if j not in centre_cache:
-                        centre_cache[j] = _detached_centres(shape_part, keys, frame, budget)
-                    centres = centre_cache[j]
-                    # Only project a mixed island whole if it belongs to a single
-                    # terminal room on the native cell grid. Never use a majority,
-                    # move it across a centre tie, or drop an absent target.
-                    if (covered and set(keys) <= set(groups[0] + groups[1])
-                            and centres and centres['total'] and not centres['ambiguous']):
-                        possible = [k for k, group in enumerate(groups) if len(group) == 1
-                                    and centres['counts'].get(group[0]) == centres['total']]
-                        if possible:
-                            owner = groups[possible[0]][0]
-                            grid_detached.append({'component': j+1, 'room': owner+1, 'cells': centres['total'],
-                                                  'other_px2': round(sum(part.area for key, part in keys.items()
-                                                                         if key != owner), 3)})
-                            keys = {owner: shape_part}
-                if len(possible) != 1:
-                    reject('detached_owner_unresolved', i+1, owners, stroke, trace,
-                           detached=(None, shape_part, keys, groups, j+1, centres))
-                    break
-                side = carry[possible[0]]
-                for key, part in keys.items():
-                    side.setdefault(key, []).append(part)
-            else:
-                if set(groups[0]).intersection(groups[1]) or set(groups[0] + groups[1]) != set(fragment.parts):
-                    reject('crosses_area', i+1, owners, stroke, trace)
-                    continue
-                # Mixed children retain their saved target partition. In the
-                # conditional island case the whole island goes to a terminal
-                # child; the final polygon check still uses the original target.
-                projected = [{k: fragment.parts[k] for k in group} for group in groups]
-                if grid_detached:
-                    projected = [{k: _union([owners[k], *carry[side].get(k, [])]) for k in group}
-                                 for side, group in enumerate(groups)]
-                child_shapes = [_union(parts.values()) for parts in projected]
-                actual = [_union([piece, *(p for parts in islands.values() for p in parts)])
-                          for piece, islands in zip(pieces, carry, strict=True)]
-                if not _covers_core_once(shape, child_shapes) or not _covers_core_once(shape, actual):
-                    reject('incomplete_target', i+1, owners, stroke, trace)
-                    continue
-                xy = None if first_only else _centre_grid(shape, frame, budget)
-                impact = min(int(contains_xy(piece, *xy).sum()) for piece in actual) if xy is not None else None
-                result = _Divide(tuple(_Fragment(part, mapping) for part, mapping in zip(child_shapes, projected, strict=True)),
-                                 groups, rounded, bool(grid_detached or trace.get('verification') == 'grid'),
-                                 len(components)-1, trace['side_piece_counts'], impact, grid_detached)
-                if first_only:
-                    return [result], [], []
-                # Look-ahead is identical for the same projected target groups.
-                # Keep geometry-distinct conditional assignments separate.
-                key = (tuple(sorted(tuple(sorted(g)) for g in groups)),
-                       tuple(sorted(child.shape.normalize().wkb for child in result.children))
-                       if grid_detached else ())
-                old = candidates.get(key)
-                if old is None or result.priority < old.priority:
-                    candidates[key] = result
-        if rejected['search_limit']:
-            break
+            # Mixed children retain their saved target partition. In the
+            # conditional island case the whole island goes to a terminal
+            # child; the final polygon check still uses the original target.
+            projected = [{k: fragment.parts[k] for k in group} for group in groups]
+            if grid_detached:
+                projected = [{k: _union([checked_owners[k], *carry[side].get(k, [])]) for k in group}
+                             for side, group in enumerate(groups)]
+            child_shapes = [_union(parts.values()) for parts in projected]
+            actual = [_union([piece, *(p for parts in islands.values() for p in parts)])
+                      for piece, islands in zip(pieces, carry, strict=True)]
+            if not _covers_core_once(shape, child_shapes) or not _covers_core_once(shape, actual):
+                fail('incomplete_target')
+                continue
+            xy = None if first_only else _centre_grid(shape, frame, budget)
+            impact = min(int(contains_xy(piece, *xy).sum()) for piece in actual) if xy is not None else None
+            result = _Divide(tuple(_Fragment(part, mapping) for part, mapping in zip(child_shapes, projected, strict=True)),
+                             groups, rounded, bool(grid_detached or trace.get('verification') == 'grid'),
+                             len(components)-len(checked), trace['side_piece_counts'], impact, grid_detached, len(checked), focus)
+            if first_only:
+                return [result], [], []
+            # Look-ahead is identical for the same projected target groups.
+            # Keep geometry-distinct conditional assignments separate.
+            key = (tuple(sorted(tuple(sorted(g)) for g in groups)),
+                   tuple(sorted(child.shape.normalize().wkb for child in result.children))
+                   if grid_detached else ())
+            old = candidates.get(key)
+            if old is None or result.priority < old.priority:
+                candidates[key] = result
+    samples = samples[:MAX_SAMPLES_PER_BLOCKER-len(alternatives)] + alternatives
     checks = [{'reason': reason, 'count': n, **({'cell': cells[reason]} if reason in cells else {})}
               for reason, n in rejected.most_common()]
     return (sorted(candidates.values(), key=lambda trial: trial.priority),
@@ -352,7 +519,8 @@ def simulate_sequence(fp, native, targets):
                       'endpoints_mm': _robot_endpoints_mm(trial.line, fp.frame), 'grid_only': trial.grid_only,
                       'detached_pieces': trial.detached, 'cut_piece_counts': trial.counts,
                       'affected_floor_cells': trial.floor_cells, 'lookahead_reordered': reordered,
-                      'grid_detached': trial.grid_detached})
+                      'grid_detached': trial.grid_detached, 'checked_components': trial.checked_components,
+                      'focus_room': trial.focus_room+1 if trial.focus_room is not None else None})
 
     # Never merge into a target with a pending mixed-owner fragment. For
     # other targets an unsegmented patch may coexist with a useful partial

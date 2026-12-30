@@ -13,6 +13,13 @@ MAX_SAMPLES = 48
 MAX_POINTS = 9_600
 
 
+def largest_overlap(owners):
+    ranked = sorted(owners, key=lambda k: (-owners[k].area, k))
+    if ranked and (len(ranked) == 1 or owners[ranked[0]].area > owners[ranked[1]].area):
+        return ranked[0]
+    return None
+
+
 def _ownership(sides, owners, groups):
     """Separate wrong-side floor from a partition with no known side assignment."""
     parts = {k: [_join(list(_polygons(intersection(shape, side, grid_size=GRID))))
@@ -55,6 +62,9 @@ def rejection_samples(samples, total, budget):
     for sample in samples[:budget['samples']]:
         row = {'reason': sample['reason'], 'component': sample['component'], 'rooms': sample['rooms']}
         rows.append(row)
+        for key in ('alternative', 'focus_room', 'target_component'):
+            if sample.get(key) is not None:
+                row[key] = sample[key]
         if 'stroke' in sample:
             trace = sample['trace']
             row.update(stroke=_preview_lines(sample['stroke'])[0], stage=trace['stage'])
@@ -80,14 +90,13 @@ def rejection_samples(samples, total, budget):
                                    'rooms': [{'room': k+1, 'px2': round(part.area, 3)} for k, part in owners.items()],
                                    'outputs_rooms': [sorted(k+1 for k in group) for group in groups],
                                    'polygons': overlay(shape, 'polygon', row)}
-                ranked = sorted(owners, key=lambda k: (-owners[k].area, k))
-                if ranked and (len(ranked) == 1 or owners[ranked[0]].area > owners[ranked[1]].area):
-                    largest = ranked[0]
-                    if all(largest not in group for group in groups):
-                        row['detached']['largest_overlap_absent_room'] = largest+1
+                largest = largest_overlap(owners)
+                if largest is not None and all(largest not in group for group in groups):
+                    row['detached']['largest_overlap_absent_room'] = largest+1
                 if centres is not None:
                     row['detached']['cell_centres'] = {'total': centres['total'], 'ambiguous': centres['ambiguous'],
                         'rooms': [{'room': key+1, 'count': count} for key, count in centres['counts'].items()]}
+                    row['detached']['cell_marks'] = {k: centres[k] for k in ('marks', 'cell_size', 'mark_count')}
             if 'crossing' in sample:
                 shape, line = sample['crossing']
                 row['crossings'] = overlay(_crossed_floor(shape, line), 'lines', row)

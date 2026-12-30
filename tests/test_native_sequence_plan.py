@@ -56,14 +56,15 @@ class NativeSequencePlanTests(unittest.TestCase):
         b = box(0,4,8,12).union(box(12,4,20,12))
         c = box(0,12,8,24).union(box(12,12,20,24))
         native = {5: unary_union([a,b,c])}
-        with patch.object(planner, '_MAX_LOOKAHEAD_TRIALS', 0):
-            limited = run([a,b,c], native)
+        with patch.object(planner, '_MAX_ALTERNATIVES', 0):
+            with patch.object(planner, '_MAX_LOOKAHEAD_TRIALS', 0):
+                limited = run([a,b,c], native)
+            report = run([a,b,c], native)
         self.assertEqual(limited['state'], 'partial')
         self.assertTrue(limited['limited'])
         self.assertEqual(limited['steps'][0]['affected_floor_cells'], 5)
         self.assertFalse(limited['steps'][0]['lookahead_reordered'])
         self.assertEqual(limited['blockers'][0]['checks'][0]['reason'], 'detached_owner_unresolved')
-        report = run([a,b,c], native)
         self.assertEqual(report['state'], 'planned')
         first, second = report['steps']
         self.assertTrue(first['lookahead_reordered'])
@@ -75,11 +76,79 @@ class NativeSequencePlanTests(unittest.TestCase):
         a,b,c = box(0,0,8,8), box(8,0,16,8), box(16,0,24,8)
         left,right = box(8,12,16,16), box(16,12,24,16)
         report = run([a,b.union(left),c.union(right)], {6:unary_union([a,b,c,left,right])})
-        first, = report['steps']
+        first, second = report['steps']
         self.assertCountEqual(first['outputs_rooms'], [[1], [2,3]])
         self.assertFalse(first['grid_only'])
         self.assertEqual(first['detached_pieces'], 1)
-        self.assertEqual(report['state'], 'partial')
+        self.assertEqual(second['checked_components'], 2)
+        self.assertEqual(report['state'], 'planned')
+
+    def test_room_first_cut_isolates_missing_room_and_links_remaining_owners(self):
+        hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)
+        bath, branch = box(0,16,12,20), box(12,16,20,20)
+        targets = [bath, hall.union(branch), living, entry]
+        report = run(targets, {5: unary_union(targets)})
+        self.assertEqual(report['state'], 'planned')
+        first = report['steps'][0]
+        self.assertEqual(first['focus_room'], 1)
+        self.assertCountEqual(first['outputs_rooms'], [[1], [2,3,4]])
+        self.assertEqual(first['detached_pieces'], 1)
+        self.assertEqual(first['affected_floor_cells'], 3)
+        self.assertFalse(first['grid_only'])
+        self.assertEqual(len(report['final']), 4)
+
+    def test_room_first_cut_does_not_guess_where_to_put_unlinked_floor(self):
+        hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)
+        bath, branch = box(0,16,12,20), box(12,16,20,20)
+        unlinked = box(24,16,32,20)
+        targets = [bath, hall.union(branch), living, entry, unlinked]
+        report = run(targets, {5: unary_union(targets)})
+        self.assertEqual(report['state'], 'blocked')
+        trial = next(row for row in report['blockers'][0]['rejections']['samples'] if row.get('alternative')=='focus')
+        self.assertEqual(trial['focus_room'], 1)
+        self.assertEqual(trial['detached']['largest_overlap_absent_room'], 5)
+
+    def test_joined_cut_uses_a_grid_checked_stroke_through_both_components(self):
+        large, small = box(0,0,24,12), box(0,20,32,28)
+        # The straight-seam component provides an axis. On the other
+        # component the saved divider bends between grid centres.
+        crooked_dining = Polygon([(0,0),(20,0),(20.5,6),(20,12),(0,12)])
+        dining = crooked_dining.union(box(0,20,20,28))
+        kitchen = large.union(small).difference(dining)
+        # This fixture from a 4-pixel grid puts three Kitchen cells opposite
+        # the bent seam; none may be dropped to fit the straight candidate.
+        with patch.object(planner, '_MAX_ALTERNATIVES', 0):
+            previous = run([dining,kitchen], {6: large.union(small)})
+        self.assertEqual(previous['state'], 'blocked')
+        report = run([dining,kitchen], {6: large.union(small)})
+        trial, = report['steps']
+        self.assertEqual(report['state'], 'planned')
+        self.assertEqual(trial['checked_components'], 2)
+        self.assertEqual(trial['cut_piece_counts'], [2,2])
+        self.assertEqual(trial['affected_floor_cells'], 9)
+        self.assertTrue(trial['grid_only'])
+
+    def test_joined_stroke_stays_blocked_when_it_crosses_another_segment(self):
+        d,k = box(0,0,20,12),box(20,0,32,12)
+        di,ki = box(0,20,20,28),box(20,20,24,28)
+        other = box(16,12,24,20)
+        report = run([d.union(di),k.union(ki),other], {6:unary_union([d,k,di,ki]),8:other})
+        self.assertEqual(report['state'], 'blocked')
+        samples = report['blockers'][0]['rejections']['samples']
+        marks = next(row['detached']['cell_marks'] for row in samples if row.get('detached',{}).get('number') == 2)
+        self.assertEqual(marks, {'mark_count':2,'cell_size':4,'marks':[
+            {'x':20,'y':20,'kind':'minority','room':2}, {'x':20,'y':24,'kind':'minority','room':2}]})
+        joined = next(row for row in samples if row.get('alternative')=='joined')
+        self.assertEqual(joined['reason'], 'joined_crosses_outside_segment')
+        self.assertTrue(joined['crossings'])
+
+    def test_joined_stroke_does_not_accept_conflicting_room_sides(self):
+        a,b = box(0,0,12,8),box(12,0,24,8)
+        left, right = box(0,16,12,24),box(12,16,24,24)
+        report = run([a.union(right),b.union(left)], {6:unary_union([a,b,left,right])})
+        self.assertEqual(report['state'], 'blocked')
+        reasons = {row['reason'] for row in report['blockers'][0]['checks']}
+        self.assertIn('joined_sides_conflict', reasons)
 
     def test_small_overlap_without_competing_centres_is_conditional_not_resolution(self):
         a,b = box(0,0,8,8), box(8,0,24,8)

@@ -1074,6 +1074,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(trial.stroke)layers.append(this._surfaceLine(trial.stroke,'#202020',6,false),this._surfaceLine(trial.stroke,'#fff',3,true));
       if(trial.rounded)layers.append(this._surfaceLine(trial.rounded,'#67e8f9',2,false));
       for(const line of trial.crossings||[])layers.append(this._surfaceLine(line,'#fb535c',4,false));
+      const grid=trial.detached?.cell_marks;
+      for(const mark of grid?.marks||[]){
+        const color=mark.kind==='ambiguous'?'#f97316':'#a3e635';
+        const cell=svg('rect');
+        for(const [key,value] of Object.entries({x:mark.x,y:mark.y,width:grid.cell_size,height:grid.cell_size,
+          fill:color,'fill-opacity':.6,stroke:color,'stroke-width':1.5,'vector-effect':'non-scaling-stroke'}))cell.setAttribute(key,value);
+        layers.append(cell);
+      }
     }
     layers.append(...labels);
     this._updateRepairSaveControls();
@@ -1113,6 +1121,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (step.endpoints_mm?`; endpoints ${step.endpoints_mm.map(p=>`(${p.join(', ')})`).join(' to ')} mm`:'')+
       (Number.isInteger(step.affected_floor_cells)?`; ${step.affected_floor_cells} native floor cells on the smaller output`:'')+
       (step.lookahead_reordered?'; preferred over a smaller cut that blocked a follow-on divide':'')+
+      (step.focus_room?`; isolates ${room(step.focus_room)} first and keeps linked floor in the other output`:'')+
+      (step.checked_components>1?`; one stroke across ${step.checked_components} components`:'')+
       (step.grid_only?'; cell-centre match only, not an exact outline':'')+
       (step.grid_detached?.length?'; '+step.grid_detached.map(part=>
         `detached component ${part.component}: all ${part.cells} native cell centres fall in saved ${room(part.room)} (${part.other_px2} px\u00b2 overlap with other targets)`).join('; '):'')+
@@ -1125,6 +1135,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       crosses_area:'The tested cut would cross a target room',
       no_straight_transition:'No straight target transition was found',
       rounding_moves_boundary:'Rounding moves the target boundary',
+      no_joined_stroke:'No straight candidate spanned the two intended components',
+      focus_room_not_separated:'The tested cut did not isolate the missing room on its own',
       detached_grid_outline_mismatch:'Detached floor is modeled at cell centres only; the saved outline still differs and no merge is proposed for this room',
       incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason);
     list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
@@ -1135,12 +1147,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (item.rejections?.omitted?` ${item.rejections.omitted} rejected check(s) omitted from the map selector.`:'')));
     const selected=select.value||'';
     const inspections=blockers.flatMap(item=>(item.rejections?.samples||[]).map(trial=>({item,trial})));
+    const alternativeName=trial=>trial.alternative==='joined'?'Joined trial':trial.alternative==='focus'?'Room-first trial':'';
     const choices=[option('','Saved target outlines'),
       ...(final.length?[option('final','Projected rooms (resolved only)')]:[]),
       ...steps.flatMap((step,i)=>step.lines.length?[option(`s${i}`,`Step ${i+1}: ${kind(step)} ${step.inputs.join(' + ')}`)]:[]),
       ...blockers.flatMap((item,i)=>item.polygons.length?[option(`b${i}`,`Unresolved: ${blockerName(item)}`)]:[]),
       ...inspections.map(({item,trial},i)=>option(`r${i}`,
-        `${blockerName(item)} — ${trial.stroke?'Rejected cut':'No cut'} · component ${trial.component} · ${checkName(trial.reason)} [${i+1}]`))];
+        `${blockerName(item)} — ${alternativeName(trial)||(trial.stroke?'Rejected cut':'No cut')} · component ${trial.component} · ${checkName(trial.reason)} [${i+1}]`))];
     select.replaceChildren(...choices);
     select.value=choices.some(choice=>choice.value===selected)?selected:'';
     this.q('recovery-sequence-options').hidden=choices.length===1;
@@ -1162,10 +1175,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       const {item,trial}=inspections[Number(select.value.slice(1))];
       const label=`${blockerName(item)}, component ${trial.component}`;
       let text=`${label}: ${checkName(trial.reason)}. Target rooms here: ${trial.rooms.map(room).join(' + ')}. `;
+      if(trial.alternative==='joined')text+=`Joined trial with component ${trial.target_component}. `;
+      if(trial.alternative==='focus')text+=`Room-first trial to isolate ${room(trial.focus_room)}. `;
       if(trial.stroke){
         text+='White dashes: attempted stroke.'+(trial.rounded?' Cyan: stroke after endpoint rounding; it may overlap the white line.':'')+
           (trial.stage==='rounded'?' Check reached the rounded-stroke stage.':' Rejected before endpoint rounding.');
-      }else{
+      }else if(!trial.alternative){
         text+='No stroke was generated for this component; '+(trial.component_polygons?.length?'orange outlines the floor examined.':'the floor outline is not shown.');
       }
       if(trial.crossings?.length)text+=' Red: part of the stroke crossing other floor.';
@@ -1193,6 +1208,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
         if(piece.cell_centres){
           const cells=piece.cell_centres;
           text+=` Native floor cell centres (${cells.total}): ${cells.rooms.map(row=>`${room(row.room)} (${row.count})`).join(' + ')}; ${cells.ambiguous} ambiguous or unassigned.`;
+        }
+        const grid=piece.cell_marks;
+        if(grid?.marks.length){
+          if(grid.marks.some(mark=>mark.kind==='minority'))text+=' Lime squares: competing saved room cell centres.';
+          if(grid.marks.some(mark=>mark.kind==='ambiguous'))text+=' Orange squares: ambiguous or unassigned cell centres.';
+          if(grid.marks.length<grid.mark_count)text+=` Showing ${grid.marks.length} of ${grid.mark_count} marked cells.`;
         }
       }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
