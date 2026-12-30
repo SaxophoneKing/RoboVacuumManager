@@ -162,7 +162,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
             <p id="native-diag-divide-evidence" class="muted"></p>
             <section aria-labelledby="recovery-heading">
               <h3 id="recovery-heading">Saved layout recovery preview</h3>
-              <p>Read-only snapshot. This does not restore a draft, publish, or verify the Divide.</p>
+              <p>Viewing this snapshot does not save a draft, publish, or verify the Divide.</p>
               <ul id="recovery-references"></ul>
               <p id="recovery-status" role="status" aria-live="polite"></p>
               <div id="recovery-preview" hidden>
@@ -181,6 +181,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
                   <select id="recovery-gap-room" aria-describedby="recovery-gap-detail"></select>
                 </div>
                 <p id="recovery-gap-detail" class="muted" role="status" hidden></p>
+                <div id="recovery-draft-save" hidden>
+                  <button type="button" id="recovery-save-repair" aria-describedby="recovery-save-note">Save repair as draft…</button>
+                  <p id="recovery-save-note" class="muted"></p>
+                </div>
+                <p id="recovery-save-status" role="status" aria-live="polite"></p>
                 <svg id="recovery-map" role="img" aria-label="Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot" viewBox="0 0 1 1">
                   <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
                 </svg>
@@ -240,7 +245,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
   disconnectedCallback(){
     this._mounted=false;this._generation=(this._generation||0)+1;this._loading=false;this._busy=false;this._started=false;
     if(this._imageUrl)URL.revokeObjectURL(this._imageUrl);
-    this._nativeDiagRun=null;this.q('native-diag-report').hidden=true;this._clearRecovery();
+    this._nativeDiagRun=null;this._recoveryApplyRun=null;this.q('native-diag-report').hidden=true;this._clearRecovery();
     this._imageUrl=null;this._source=null;this._data=null;this._size=null;this._catalog=null;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;
   }
   set hass(value){this._hass=value;this._maybeLoad();}
@@ -249,23 +254,28 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _bindRobot(){
     this.q('native-check').onclick=()=>this._checkNative();
     this.q('native-diag-read').onclick=()=>this._readNativeDiagnostics();
-    this.q('recovery-reference').onchange=()=>{this._resetCoverageRepair();this._renderRecovery(true);};
+    this.q('recovery-reference').onchange=()=>{
+      if(this._recoveryApplyRun)return;
+      this._resetCoverageRepair();this._renderRecovery(true);
+    };
+    this.q('recovery-save-repair').onclick=()=>this._saveCoverageRepair();
     this.q('recovery-repair-toggle').onclick=()=>{
-      if(this._repairPlan()?.state!=='ready')return;
+      if(this._recoveryApplyRun||this._repairPlan()?.state!=='ready')return;
       this._coverageRepair.active=!this._coverageRepair.active;
       this._renderRecovery();
     };
     this.q('recovery-gap').onchange=()=>{
+      if(this._recoveryApplyRun)return;
       this._coverageRepair.gap=Number(this.q('recovery-gap').value);
       this._renderRecovery();
     };
     this.q('recovery-gap-room').onchange=()=>{
       const {active,gap,choices}=this._coverageRepair;
       const part=this._repairPlan()?.gaps?.[gap];
-      if(!active||!part||part.rooms.length<2)return;
+      if(this._recoveryApplyRun||!active||!part||part.rooms.length===1)return;
       const value=this.q('recovery-gap-room').value;
       if(value==='')choices.delete(gap);
-      else if(part.rooms.includes(Number(value)))choices.set(gap,Number(value));
+      else if(this._repairRoomOptions(part).includes(Number(value)))choices.set(gap,Number(value));
       this._renderRecovery();
     };
     this.q('recovery-native').onchange=()=>this._renderRecovery();
@@ -712,10 +722,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _renderNativeDiagnostics(){
     const allowed=this._hass?.user?.is_admin===true;
     this.q('native-diagnostics').hidden=!allowed;
-    this.q('native-diag-read').disabled=!allowed||Boolean(this._nativeDiagRun);
+    this.q('native-diag-read').disabled=!allowed||Boolean(this._nativeDiagRun||this._recoveryApplyRun);
+    this._updateRepairSaveControls();
   }
   async _readNativeDiagnostics(){
-    if(!this._hass?.user?.is_admin||this._nativeDiagRun)return;
+    if(!this._hass?.user?.is_admin||this._nativeDiagRun||this._recoveryApplyRun)return;
     const run=this._nativeDiagRun={};
     this.q('native-diag-report').hidden=true;this._clearRecovery();
     const status=(text,error=false)=>this._nativeStatus('native-diag-status',text,error);
@@ -792,7 +803,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
   }
   _clearRecovery(){
     if(this._recoveryUrl)URL.revokeObjectURL(this._recoveryUrl);
-    this._recoveryUrl=null;this._recovery=null;this._resetCoverageRepair();
+    this._recoveryUrl=null;this._recovery=null;this._resetCoverageRepair();this._repairSaveExpired=false;
+    this.q('recovery-save-status').textContent='';
     this.q('recovery-preview').hidden=true;
     this.q('recovery-references').replaceChildren();
     this.q('recovery-layers').replaceChildren();
@@ -842,9 +854,73 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._hass?.user?.is_admin||this.q('recovery-reference').value!=='published')return null;
     return this._recovery?.references.published.repair;
   }
+  _repairRoomOptions(part){
+    const rooms=this._recovery.references.published.rooms;
+    return (part.rooms.length?part.rooms:rooms.map((_,i)=>i)).filter(i=>rooms[i].assignment==='area');
+  }
+  _previewRepairOwner(part,i){return part.rooms.length===1?part.rooms[0]:this._coverageRepair.choices.get(i);}
+  _repairSaveBlock(plan){
+    if(this._recoveryApplyRun)return 'Rechecking the current floor and saved revisions…';
+    if(this._repairSaveExpired)return 'Read diagnostics again before attempting another repair save.';
+    if(!plan.save?.stamp)return plan.save?.blocked==='overlap'?'Existing overlaps must be resolved before a repair draft can be saved.':
+      plan.save?.blocked==='area'?'Every published room must have an existing Home Assistant Area.':'Saving is not available for this preview.';
+    if(this.dirty||this.mode||this.pending||this.review)return 'Finish or discard your current editor changes before saving a repair.';
+    if(this._nativeDiagRun||this._busy||this._loading)return 'Wait for the current operation to finish.';
+    const owners=plan.gaps.map((part,i)=>this._previewRepairOwner(part,i));
+    if(owners.includes(undefined))return 'Assign every remaining yellow gap before saving the repair.';
+    if(plan.rooms.some((room,i)=>!room.polygons.length&&!owners.includes(i)))return 'A saved room has no floor in this proposal. Its assignment cannot be removed by this repair.';
+    return '';
+  }
+  _updateRepairSaveControls(){
+    const plan=this._repairPlan();
+    const active=plan?.state==='ready'&&this._coverageRepair?.active;
+    for(const id of ['recovery-reference','recovery-repair-toggle','recovery-gap','recovery-gap-room']){
+      this.q(id).disabled=Boolean(this._recoveryApplyRun);
+    }
+    this.q('recovery-draft-save').hidden=!active;
+    const block=active?this._repairSaveBlock(plan):'';
+    this.q('recovery-save-repair').disabled=!active||Boolean(block);
+    this.q('recovery-save-note').textContent=block||(active?(plan.save.draft_revision?
+      `Replaces saved draft ${plan.save.draft_revision} with the reviewed repair. Publication is separate.`:
+      'Saves a new Home Assistant draft only. Publication is separate.'):'');
+  }
+  async _saveCoverageRepair(){
+    const plan=this._repairPlan();
+    if(plan?.state!=='ready'||!this._coverageRepair?.active||this._repairSaveBlock(plan))return;
+    const {stamp,draft_revision}=plan.save;
+    const published_revision=this._recovery.references.published.revision;
+    const question=(draft_revision?`Replace saved draft ${draft_revision} with this repair from published layout ${published_revision}?`:
+      `Save this repair from published layout ${published_revision} as a new draft?`)+
+      ' The published layout and Roborock map will not change.';
+    if(!window.confirm(question))return;
+    const choices=[...this._coverageRepair.choices.entries()];
+    const run=this._recoveryApplyRun={};
+    this._busy=true;
+    this.q('recovery-save-status').textContent='Reading the current floor before saving the Home Assistant draft…';
+    this._render();
+    let saved;
+    try{
+      const result=await this._hass.callWS({type:'vacuum_manager/room_layout/save_repair_draft',build_id:ROOM_BUILD,
+        stamp,draft_revision,published_revision,choices});
+      if(this._recoveryApplyRun!==run)return;
+      if(result?.draft_revision!==draft_revision+1||result.published_revision!==published_revision){
+        throw new Error('The save reply could not be verified. Check the saved draft before retrying.');
+      }
+      saved=result.draft_revision;
+      this.q('recovery-save-status').textContent=`Saved repair as draft ${saved}. Published layout ${published_revision} and the Roborock map are unchanged.`;
+    }catch(err){
+      if(this._recoveryApplyRun===run)this.q('recovery-save-status').textContent=err?.message||'Could not confirm the repair save. Check the saved draft before retrying.';
+    }finally{
+      if(this._recoveryApplyRun===run){
+        this._repairSaveExpired=true;
+        this._busy=false;this._recoveryApplyRun=null;this._render();
+      }
+    }
+    if(saved)await this._loadRobot();
+  }
   _renderCoverageRepair(ref,plan,layers,labels,span,roomName){
     const {choices}=this._coverageRepair;
-    const roomFor=(part,i)=>part.rooms.length===1?part.rooms[0]:choices.get(i);
+    const roomFor=(part,i)=>this._previewRepairOwner(part,i);
     const remaining=plan.gaps.filter((part,i)=>roomFor(part,i)===undefined);
     const amount=value=>`${value>0&&value<.0005?'<0.001':Number(value.toFixed(3))} px\u00b2`;
     const review=plan.gaps.map((part,i)=>({part,i}));
@@ -857,23 +933,25 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(selected){
       gapSelect.replaceChildren(...review.map(({part,i})=>option(String(i),`Gap ${i+1} (${amount(part.px2)})`+
         (part.rooms.length===1?` — proposed for room ${part.rooms[0]+1}`:
-          choices.has(i)?' — preview choice set':part.rooms.length?' — choose room':' — no adjacent room'))));
+          choices.has(i)?' — preview choice set':part.rooms.length?' — choose room':' — no adjacent room; choose manually'))));
       gapSelect.value=String(selected.i);
       const {part,i}=selected;
-      this.q('recovery-gap-room-label').hidden=roomSelect.hidden=part.rooms.length<2;
-      roomSelect.replaceChildren(option('','Leave unresolved'),...part.rooms.map(j=>option(String(j),`${j+1}. ${roomName(ref.rooms[j])}`)));
+      const options=part.rooms.length===1?[]:this._repairRoomOptions(part);
+      this.q('recovery-gap-room-label').hidden=roomSelect.hidden=!options.length;
+      roomSelect.replaceChildren(option('','Leave unresolved'),...options.map(j=>option(String(j),`${j+1}. ${roomName(ref.rooms[j])}`)));
       roomSelect.value=choices.has(i)?String(choices.get(i)):'';
       detail.textContent=part.rooms.length===1?`Gap ${i+1} is proposed for ${part.rooms[0]+1}. ${roomName(ref.rooms[part.rooms[0]])}, the only room sharing an edge.`:
         part.rooms.length?`Gap ${i+1} shares an edge with more than one room. Your choice is for this preview only.`:
-        `Gap ${i+1} shares no edge with a saved room on the current floor. It stays uncovered and needs separate review.`;
+        `Gap ${i+1} has no adjacent room. Select its existing room only if you recognize where it belongs. No room is inferred.`;
     }
     const patched=plan.gaps.length-remaining.length;
     this.q('recovery-coverage').textContent=`Proposed floor: ${amount(remaining.reduce((sum,p)=>sum+p.px2,0))} uncovered (yellow); `+
       `${ref.overlaps.px2===0&&ref.overlaps.polygons.length?'<0.001':ref.overlaps.px2} px\u00b2 covered by multiple outlines (red); `+
       `0 px\u00b2 outside known floor after trimming. ${patched} gap patch(es) filled; ${remaining.length} unresolved.`;
-    const empty=plan.rooms.filter(room=>!room.polygons.length).length;
-    this.q('recovery-repair-note').textContent='Preview only. Green marks proposed fills; yellow gaps and red overlaps still need review. '+
-      'Area assignments are unchanged. Nothing is saved, published, or sent to the robot.'+
+    const owners=plan.gaps.map((part,i)=>roomFor(part,i));
+    const empty=plan.rooms.filter((room,i)=>!room.polygons.length&&!owners.includes(i)).length;
+    this.q('recovery-repair-note').textContent='Green marks proposed fills; yellow gaps and red overlaps still need review. '+
+      'Preview choices are not saved until you explicitly save the repair draft. Saved Area assignments are preserved.'+
       (empty?` ${empty} saved room(s) have no floor left after trimming; their assignments are still listed.`:'');
     plan.gaps.forEach((part,i)=>{
       const room=roomFor(part,i),match=room!==undefined;
@@ -930,7 +1008,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     for(const [i,room] of ref.rooms.entries()){
       const color=COLORS[i%COLORS.length],item=document.createElement('li');
       const displayed=proposed?repair.rooms[i]:room;
-      item.textContent=roomName(room)+(proposed&&!displayed.polygons.length?' — no floor in proposal':'');
+      const gainsFloor=proposed&&!displayed.polygons.length&&repair.gaps.some((part,j)=>this._previewRepairOwner(part,j)===i);
+      item.textContent=roomName(room)+(proposed&&!displayed.polygons.length&&!gainsFloor?' — no floor in proposal':'');
       areas.append(item);
       if(displayed.polygons.length)layers.append(this._path(displayed.polygons,color,'.18',false));
       if(displayed.label)labels.push(this._mapLabel(displayed.label,String(i+1),span,.034));
@@ -945,6 +1024,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     }
     if(outline?.length)layers.append(this._path(outline,'#00d5ee','0',false));
     layers.append(...labels);
+    this._updateRepairSaveControls();
   }
   _canCheckNative(){
     return this._robotReady()&&this._data?.published_revision>0&&!this.mode&&!this.pending&&!this.review;

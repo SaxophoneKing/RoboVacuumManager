@@ -222,6 +222,135 @@ class NativeMapDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.draft.writes or self.published.writes)
         self.send.assert_not_awaited()
 
+    async def review_repair(self, *, regions=None):
+        initial = await api._snapshot(self.hass, *self.binding)
+        rooms = regions or [self.region('k', 'kitchen', 1, 6), self.region('d', 'dining', 10, 16)]
+        self.draft.old = {'signature': initial['context']['signature'], 'revision': 4,
+                          'footprint': initial['footprint'].identity, 'regions': rooms, 'new_rooms': []}
+        self.published.old = {**self.draft.old, 'schema': 3, 'revision': 10, 'size': [20, 4],
+                              'space_calibration': 'calibration', 'robot_draft_revision': 4,
+                              'native_sync': 'unconfirmed', api.TEST_KEY: {'status': 'accepted',
+                                  'published_revision': 9, 'readback': {'state': 'map_changed'}}}
+        self.set_repair_floor()
+        await self.read()
+        self.assertFalse(self.errors)
+        return self.results[-1]['recovery']['references']['published']['repair']
+
+    def set_repair_floor(self, raw=(31, 31, 31, 1, 31), seq=24):
+        self.current = content(5, 1, bytes(raw))
+        self.current.map_data.additional_parameters['map_sequence'] = seq
+        raw_map = self.current.raw_api_response
+        self.current.raw_api_response = raw_map[:16] + seq.to_bytes(4, 'little') + raw_map[20:]
+
+    async def commit_repair(self, plan, choices=None, **overrides):
+        await api.save_repair_draft(self.hass, self.conn, {
+            'id': 6, 'build_id': api.BUILD_ID, 'stamp': plan['save'].get('stamp', 'invalid'),
+            'draft_revision': 4, 'published_revision': 10,
+            'choices': [[1, 1], [2, 0]] if choices is None else choices, **overrides})
+
+    async def test_repair_saves_only_draft_with_ambiguous_and_isolated_choices(self):
+        plan = await self.review_repair()
+        self.assertEqual([gap['rooms'] for gap in plan['gaps']], [[0], [0, 1], []])
+        self.assertEqual(plan['save']['draft_revision'], 4)
+        self.assertFalse(self.draft.writes or self.published.writes)
+        published = deepcopy(self.published.old)
+        self.set_repair_floor(seq=25)  # Fresh content and new sequence, same geometry.
+        await self.commit_repair(plan)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.results[-1], {'draft_revision': 5, 'published_revision': 10})
+        self.assertEqual(len(self.draft.writes), 1)
+        self.assertEqual(self.published.old, published)
+        self.assertFalse(self.published.writes)
+        draft = self.draft.old
+        self.assertEqual([(row['id'], row['area_id']) for row in draft['regions']], [('k', 'kitchen'), ('d', 'dining')])
+        self.assertTrue(shape_of(draft['regions'][0], [20, 4])[0].equals(box(0, 0, 6, 4).union(box(16, 0, 20, 4))))
+        self.assertTrue(shape_of(draft['regions'][1], [20, 4])[0].equals(box(6, 0, 12, 4)))
+        self.assertFalse(draft['new_rooms'])
+        await api.robot_room_draft(self.hass, self.conn, {'id': 7, 'action': 'get'})
+        restored = self.results[-1]
+        self.assertEqual((restored['revision'], restored['published_revision'], restored['stale'], restored['published']),
+                         (5, 10, False, False))
+        self.assertEqual(restored[api.TEST_KEY], published[api.TEST_KEY])
+        self.assertFalse(restored['live_divide_enabled'])
+        self.home.refresh.assert_awaited()
+        self.assertEqual(self.home.refresh.await_count, 2)
+        self.coordinator.update_map.assert_not_awaited()
+        self.send.assert_not_awaited()
+        self.set_repair_floor(seq=26)
+        await self.commit_repair(plan)  # Replay cannot overwrite draft 5.
+        self.assertIn('saved draft or published layout changed', self.errors[-1][-1])
+        self.assertEqual(len(self.draft.writes), 1)
+
+    async def test_repair_refuses_a_floor_patch_that_moved_without_changing_floor_area(self):
+        plan = await self.review_repair()
+        self.set_repair_floor(raw=(31, 31, 31, 31, 1), seq=25)
+        before = deepcopy((self.draft.old, self.published.old))
+        await self.commit_repair(plan)
+        self.assertIn('floor, saved references, or Area names changed', self.errors[-1][-1])
+        self.assertEqual((self.draft.old, self.published.old), before)
+        self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
+
+    async def test_repair_requires_every_choice_and_rejects_duplicate_or_unrelated_candidates(self):
+        plan = await self.review_repair()
+        for choices, message in (([[1, 1]], 'Assign every remaining gap'),
+                                 ([[1, 1], [1, 0]], 'repeated'),
+                                 ([[0, 1], [1, 1], [2, 0]], 'Only a listed room'),
+                                 ([[1, 2], [2, 0]], 'Invalid'),
+                                 ([[1, True], [2, 0]], 'Invalid')):
+            with self.subTest(choices=choices):
+                self.set_repair_floor()
+                await self.commit_repair(plan, choices=choices)
+                self.assertIn(message, self.errors[-1][-1])
+                self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
+
+    async def test_repair_rejects_stale_saved_references_area_names_and_cached_reads(self):
+        plan = await self.review_repair()
+        self.published.old['revision'] = 11
+        self.set_repair_floor()
+        await self.commit_repair(plan)
+        self.assertIn('saved draft or published layout changed', self.errors[-1][-1])
+        self.published.old['revision'] = 10
+        self.areas['dining'] = S(name='Dining renamed')
+        self.set_repair_floor()
+        await self.commit_repair(plan)
+        self.assertIn('Area names changed', self.errors[-1][-1])
+        self.home.refresh.side_effect = None
+        await self.commit_repair(plan)
+        self.assertIn('No fresh map was confirmed', self.errors[-1][-1])
+        self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
+
+    async def test_repair_refuses_when_a_new_cached_map_arrives_during_validation(self):
+        plan = await self.review_repair()
+        self.set_repair_floor()
+
+        async def job(work, *args):
+            result = work(*args)
+            if work is api.build_repaired_draft:
+                self.set_repair_floor(raw=(31, 31, 31, 31, 1), seq=26)
+                await self.refresh()
+            return result
+
+        self.hass.async_add_executor_job = job
+        await self.commit_repair(plan)
+        self.assertIn('map updated during this edit', self.errors[-1][-1])
+        self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
+
+    async def test_repair_overlaps_or_missing_areas_remain_preview_only(self):
+        for first, blocker, error in ((self.region('k', 'kitchen', 0, 11), 'overlap', 'overlapping outlines'),
+                                     (self.region('k', 'deleted', 0, 6), 'area', 'existing Home Assistant Area')):
+            with self.subTest(blocker=blocker):
+                plan = await self.review_repair(regions=[first, self.region('d', 'dining', 10, 16)])
+                self.assertEqual(plan['save'], {'blocked': blocker})
+                self.set_repair_floor()
+                await self.commit_repair(plan)
+                self.assertIn(error, self.errors.pop()[-1])
+                self.assertFalse(self.draft.writes or self.published.writes)
+        self.send.assert_not_awaited()
+
     async def test_refresh_timeout_distinguishes_cache_from_no_result(self):
         async def slow():
             await sleep(60)
