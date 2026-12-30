@@ -863,3 +863,41 @@ test('a stale repair error does not reload, retry or silently discard review cho
   assert.match(e.q('recovery-coverage').textContent,/2 unresolved/);
   assert.equal(e.q('recovery-gap-room').value,'');
 });
+
+test('read-only sequence shows divides, merge primary and blockers, and numbers resolved rooms consecutively',async()=>{
+  const {e,calls}=draftEditor();e._bindRobot();
+  const report=recoveryFixture(e.testBuild),refs=report.recovery.references;
+  // Keep one unrelated target unresolved between the Kitchen and Dining in
+  // the original display order, to verify dense numbering in the projection.
+  refs.published.rooms.splice(1,0,{...refs.published.rooms[0],name:'Hall'});
+  refs.published.sequence={state:'partial',target_count:3,steps:[
+    {kind:'divide',inputs:['N6'],outputs:['P1a','P1b'],outputs_rooms:[[1],[3]],grid_only:true,
+      detached_pieces:1,cut_piece_counts:[1,2],endpoints_mm:[[100,200],[100,300]],lines:[[{x:4,y:0},{x:4,y:6}]]},
+    {kind:'merge',inputs:['N3','P1a'],outputs:['P2'],outputs_rooms:[[1]],primary:'N3',lines:[[{x:3,y:0},{x:3,y:6}]]}],
+    blockers:[{segment:null,px2:4,rooms:[2],polygons:outline,checks:[{reason:'unsegmented',count:1}]}],
+    final:[{room:1,ref:'P2',primary:'N3'},{room:3,ref:'P1b',primary:'P1b'}]};
+  refs.draft.sequence={state:'target_coverage'};
+  e._hass.callWS=async msg=>{calls.push(msg);return report;};
+  await e.q('native-diag-read').onclick();
+  const details=e.q('recovery-sequence'), overlay=e.q('recovery-sequence-overlay');
+  assert.equal(details.hidden,false);
+  assert.match(e.q('recovery-sequence-summary').textContent,/Partial preview.*1 divide\(s\), 1 merge\(s\); 2 of 3.*Conditional/);
+  const steps=e.q('recovery-sequence-steps').children.map(item=>item.textContent);
+  assert.match(steps[0],/Divide N6.*P1a \(1\. Kitchen\).*cell-centre match only.*detached piece.*1 \+ 2 cut pieces/);
+  assert.match(steps[1],/Merge N3 \+ P1a.*largest starting fragment N3/);
+  assert.match(e.q('recovery-sequence-blocks').children[0].textContent,/Unsegmented floor.*2\. Hall.*no current Roborock segment ID/);
+  details.open=true;details.ontoggle();
+  overlay.value='s0';overlay.onchange();
+  assert.ok(e.q('recovery-layers').children.some(n=>n.attributes.stroke==='#58e9ff'));
+  overlay.value='s1';overlay.onchange();
+  assert.ok(e.q('recovery-layers').children.some(n=>n.attributes.stroke==='#ffd464'));
+  overlay.value='b0';overlay.onchange();
+  assert.ok(e.q('recovery-layers').children.some(n=>n.attributes.fill==='#ff8a33'));
+  overlay.value='final';overlay.onchange();
+  assert.deepEqual(e.q('recovery-areas').children.map(n=>n.textContent),['Kitchen \u2014 projected P2','Dining \u2014 projected P1b']);
+  assert.deepEqual(e.q('recovery-layers').children.filter(n=>n.tag==='text').map(n=>n.textContent),['1','2']);
+  const ref=e.q('recovery-reference');ref.value='draft';ref.onchange();
+  assert.equal(overlay.value,'');
+  assert.match(e.q('recovery-sequence-summary').textContent,/target has gaps, overlaps or outside-floor geometry/);
+  assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
+});
