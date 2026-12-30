@@ -4,7 +4,7 @@ from collections import defaultdict
 from shapely import intersection, union_all
 from shapely.errors import GEOSException
 
-from .native_divide_test import TEST_KEY
+from .native_divide_test import BASELINE_KEY, TEST_KEY
 from .room_coverage import _polygons
 from .room_operations import request_regions
 from .room_recovery import recovery_preview
@@ -41,8 +41,11 @@ def _receipt(published):
     if not isinstance(receipt, dict):
         return None
     readback = receipt.get('readback') or {}
+    baseline = published.get(BASELINE_KEY)
     return {key: receipt.get(key) for key in ('state', 'status', 'segment', 'send_attempts', 'retry_ack_seen')} | {
         'readback': readback.get('state'), 'unconfirmed': published.get('native_sync') == 'unconfirmed',
+        'published_revision': receipt.get('published_revision'),
+        'baseline_recorded': isinstance(baseline, dict) and baseline.get('schema') == 1,
     }
 
 

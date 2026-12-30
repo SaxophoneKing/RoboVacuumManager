@@ -157,7 +157,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <div id="native-diag-report" hidden>
             <p id="native-diag-map"></p>
             <h3>Saved references</h3><ul id="native-diag-comparison"></ul>
+            <h3>Recorded Divide result</h3>
             <p id="native-diag-receipt"></p>
+            <p id="native-diag-divide-evidence" class="muted"></p>
             <section aria-labelledby="recovery-heading">
               <h3 id="recovery-heading">Saved layout recovery preview</h3>
               <p>Read-only snapshot. This does not restore a draft, publish, or verify the Divide.</p>
@@ -166,12 +168,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
               <div id="recovery-preview" hidden>
                 <div class="tools">
                   <label for="recovery-reference">Saved reference</label><select id="recovery-reference"></select>
-                  <label id="recovery-native-label" for="recovery-native">Native overlap</label>
+                  <label id="recovery-native-label" for="recovery-native">Native segment / Area overlap</label>
                   <select id="recovery-native" aria-describedby="recovery-native-detail"></select>
                 </div>
                 <p id="recovery-coverage" role="status" aria-live="polite"></p>
                 <p id="recovery-native-detail" class="muted"></p>
-                <svg id="recovery-map" role="img" aria-label="Saved room outlines and floor coverage differences on the diagnostic map snapshot" viewBox="0 0 1 1">
+                <svg id="recovery-map" role="img" aria-label="Saved room outlines, selected native segment and floor coverage on the diagnostic map snapshot" viewBox="0 0 1 1">
                   <image preserveAspectRatio="none"/><g id="recovery-layers" pointer-events="none"/>
                 </svg>
                 <h4>Saved Area assignments</h4><ol id="recovery-areas"></ol>
@@ -730,6 +732,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       `${receipt.send_attempts??'unknown'} send attempt(s), ${receipt.retry_ack_seen?'retry acknowledgment seen, ':''}`+
       `terminal result ${receipt.status||'not recorded'}, read-back ${receipt.readback||'not recorded'}. `+
       (receipt.unconfirmed?'Still unconfirmed. ':'')+'Diagnostics do not clear the receipt.':'No stored Divide receipt.';
+    this.q('native-diag-divide-evidence').textContent=(receipt?(
+      (receipt.published_revision!=null?`Original published revision: ${receipt.published_revision}. `:'')+
+      (receipt.baseline_recorded?'Pre-Divide geometry is recorded locally. ':'No saved pre-Divide geometry is available; this read cannot verify the old split. ')):'')+
+      (report.overlap_status==='compared'?(report.freshness==='refreshed'?'Refreshed':'Cached')+
+        ` native geometry can be compared against published layout ${compare.published_revision}. `+
+        'This shows where the rooms are now, not what caused the split.':'');
     const overlap={compared:'Overlap shows current native floor against published Home Assistant Area outlines. It does not verify or change either layout.',
       frame_not_verified:'Not comparing published Areas: the saved frame or calibration is not verified against this map.',
       no_published_layout:'No published Area outlines to compare.',no_known_areas:'No current Home Assistant Areas for the published outlines.',
@@ -813,11 +821,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const px=record=>`${record.px2===0&&record.polygons.length?'<0.001':record.px2} px²`;
     if(resetNative){
       nativeSelect.replaceChildren(option('','None'),...(nativeSelect.hidden?[]:native.choices.map((part,i)=>
-        option(String(i),`Segment ${part.segment} × ${part.area_name} (${px(part)})`))));
+        option(String(i),`Segment ${part.segment} \u00d7 ${part.area_name} (${px(part)})`+
+          (part.larger_overlap_area?` \u2014 mostly overlaps ${part.larger_overlap_area}`:'')))));
       nativeSelect.value='';
     }
     const choice=(!nativeSelect.hidden&&nativeSelect.value!=='')?native.choices[Number(nativeSelect.value)]:null;
-    this.q('recovery-native-detail').textContent=choice?`Purple: segment ${choice.segment} ∩ published ${choice.area_name} (${px(choice)}). This is an intersection, not verified native ownership.`:
+    const outline=choice?native.outlines?.[String(choice.segment)]:null;
+    this.q('recovery-native-detail').textContent=choice?`Purple: segment ${choice.segment} \u2229 published ${choice.area_name} (${px(choice)}). `+
+      (outline?.length?'Cyan: current native segment outline. ':'')+
+      (choice.larger_overlap_area?`The segment mostly overlaps ${choice.larger_overlap_area} but extends into ${choice.area_name}. `:'')+
+      'This is an intersection, not verified native ownership.':
       selected==='published'&&native.state==='too_complex'?'Native overlap overlays exceed preview limits; see the segment table.':
       nativeSelect.hidden?'':'Select a native overlap to see where a segment intersects a published Area.';
     this.q('recovery-coverage').textContent=`Current floor: ${px(ref.gaps)} uncovered (yellow); ${px(ref.overlaps)} covered by multiple saved outlines (red). `+
@@ -840,6 +853,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(dashed)path.setAttribute('stroke-dasharray','7 4');
       layers.append(path);
     }
+    if(outline?.length)layers.append(this._path(outline,'#00d5ee','0',false));
     layers.append(...labels);
   }
   _canCheckNative(){
@@ -956,8 +970,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
       const readback=result.readback;
       const replies={accepted:'terminal OK',refused:'terminal refusal',unknown:'no recognized terminal reply'};
       const maps={unchanged:'fresh map unchanged',unexpected:'unexpected native boundary or segment change',
-        map_changed:'map identity or footprint changed',unavailable:'fresh map could not be verified'};
+        map_changed:'read-back reported a map change',
+        footprint_changed:'same map, changed footprint; split not confirmed',unavailable:'fresh map could not be verified'};
+      const boundaries={equivalent:'matches on compared floor',changed:'differs',ambiguous:'ambiguous'};
       const map=readback.state==='verified'?`intended split verified on the robot as segments ${readback.segments.join(' and ')} (${readback.cells_compared} floor cells checked)`:
+        readback.state==='split_observed'?`two segments observed (${readback.segments.join(' and ')})`+
+          (readback.comparison_scope==='common_floor'?' on shared floor; footprint changed':'')+
+          `; boundary ${boundaries[readback.boundary]||'not verified'}. Still unconfirmed`:
         maps[readback.state]||'map outcome unknown';
       text=`One LAN Divide send attempt (RPC ID ${result.request_id}); ${result.retry_ack_seen?'retry acknowledgment seen; ':''}`+
         `${replies[result.status]||result.status}${result.error_code?` (${result.error_code})`:''}. Read-back: ${map}. No resend or MQTT write fallback.`;
