@@ -1099,6 +1099,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const conditional=steps.some(step=>step.grid_only||step.detached_pieces||step.cut_piece_counts?.some(n=>n>1));
     this.q('recovery-sequence-summary').textContent=(states[plan.state]||'Sequence preview unavailable.')+
       (plan.target_count?` ${divides} divide(s), ${steps.length-divides} merge(s); ${final.length} of ${plan.target_count} target rooms resolved in the model.`:'')+
+      (plan.divide_order==='smallest_valid_first'&&divides?' Divides prefer the smaller output by native floor-cell count, with a one-step continuation check for alternatives.':'')+
       (conditional?' Conditional projection: see the geometry assumptions beside the proposed divides.':'')+
       (plan.limited?' The bounded search reached a limit.':'')+' No robot operation was verified or sent.';
     const room=n=>`${n}. ${roomName(ref.rooms[n-1])}`;
@@ -1110,7 +1111,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
       step.outputs.map((out,i)=>`${out} (${step.outputs_rooms[i].map(room).join(' + ')})`).join(' / ')+
       (step.primary?`; largest starting fragment ${step.primary}`:'')+
       (step.endpoints_mm?`; endpoints ${step.endpoints_mm.map(p=>`(${p.join(', ')})`).join(' to ')} mm`:'')+
+      (Number.isInteger(step.affected_floor_cells)?`; ${step.affected_floor_cells} native floor cells on the smaller output`:'')+
+      (step.lookahead_reordered?'; preferred over a smaller cut that blocked a follow-on divide':'')+
       (step.grid_only?'; cell-centre match only, not an exact outline':'')+
+      (step.grid_detached?.length?'; '+step.grid_detached.map(part=>
+        `detached component ${part.component}: all ${part.cells} native cell centres fall in saved ${room(part.room)} (${part.other_px2} px\u00b2 overlap with other targets)`).join('; '):'')+
       (step.detached_pieces?`; ${step.detached_pieces} detached piece(s) placed by target geometry, not verified on the robot`:'')+
       (step.cut_piece_counts?.some(n=>n>1)?`; assumes firmware groups ${step.cut_piece_counts.join(' + ')} cut pieces into two outputs`:'')+
       (step.lines.length?'.':'. Map overlay exceeds preview limits.')));
@@ -1120,6 +1125,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       crosses_area:'The tested cut would cross a target room',
       no_straight_transition:'No straight target transition was found',
       rounding_moves_boundary:'Rounding moves the target boundary',
+      detached_grid_outline_mismatch:'Detached floor is modeled at cell centres only; the saved outline still differs and no merge is proposed for this room',
       incomplete_target:'Could not verify complete coverage by the proposed fragments'}[reason]||FIRST_EDIT_CHECKS[reason]||reason);
     list('recovery-sequence-blocks',blockers.map(item=>`${blockerName(item)}: ${item.px2} px\u00b2; `+
       `${item.rooms.map(room).join(' + ')||'no target room'}. `+item.checks.map(({reason,count,cell})=>
@@ -1181,6 +1187,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
           (piece.polygons.length?' (amber dashes)':'')+`; ${why[piece.status]}. `+
           (piece.rooms.length?`Saved overlap: ${piece.rooms.map(p=>`${room(p.room)} (${p.px2} px²)`).join(' + ')}. `:'')+
           `Candidate outputs: ${piece.outputs_rooms.map(group=>group.map(room).join(' + ')).join(' / ')}.`;
+        if(piece.largest_overlap_absent_room&&piece.status!=='target_absent_from_outputs'){
+          text+=` The largest saved overlap, ${room(piece.largest_overlap_absent_room)}, is absent from both outputs.`;
+        }
+        if(piece.cell_centres){
+          const cells=piece.cell_centres;
+          text+=` Native floor cell centres (${cells.total}): ${cells.rooms.map(row=>`${room(row.room)} (${row.count})`).join(' + ')}; ${cells.ambiguous} ambiguous or unassigned.`;
+        }
       }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
         (trial.geometry_unavailable?' Some geometry could not be drawn.':'')+' Diagnostic only; nothing was sent.';
