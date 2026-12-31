@@ -20,6 +20,8 @@ from .native_area_links import _native, adopt_outline, inspect_links
 from .native_division_review import review_divisions
 from .native_divide_test import BASELINE_KEY, CONFIRM, TEST_KEY, divide_baseline, journal_baseline, verify_divide
 from .native_map_diagnostics import describe_native_map
+from .native_witness_divide import (WITNESS_CONFIRM, WITNESS_KEY, prepare_witness_divide,
+                                    verify_witness_divide, witness_journal)
 from .native_room_sync import WRITER_KEY, preview_native, published_preflight, sync_after_publish
 from .roborock_footprint import check_versions, read_footprint, select_active_map, select_v1_coordinator
 from .roborock_lan_probe import LanProbeResult, load_bindings, probe_lan_status
@@ -39,6 +41,7 @@ _KEY = f"{DOMAIN}.room_editor"
 _DRAFT_KEY = f"{DOMAIN}.robot_room_draft"
 _LAN_RPC_KEY = f"{DOMAIN}.lan_rpc"
 _DIAGNOSTIC_KEY = f"{DOMAIN}.native_diagnostics"
+_WITNESS_STORE = f"{DOMAIN}.{WITNESS_KEY}"
 LIVE_DIVIDE_ENABLED = False
 _DIAGNOSTIC_SECONDS = 28
 _NATIVE_REFRESH_SECONDS = 20
@@ -50,9 +53,11 @@ def setup_room_api(hass):
     hass.data[_DRAFT_KEY] = (Store(hass, 1, _DRAFT_KEY), Lock())
     hass.data[_LAN_RPC_KEY] = Lock()
     hass.data[_DIAGNOSTIC_KEY] = Lock()
+    hass.data[_WITNESS_STORE] = Store(hass, 1, _WITNESS_STORE)
     # Retire the legacy tracing/adoption and native-publish WebSocket routes.
     websocket_api.async_register_command(hass, robot_room_draft)
     websocket_api.async_register_command(hass, native_map_diagnostics)
+    websocket_api.async_register_command(hass, native_witness_divide)
     websocket_api.async_register_command(hass, save_repair_draft)
     websocket_api.async_register_command(hass, check_lan_session)
     websocket_api.async_register_command(hass, test_lan_rpc)
@@ -644,6 +649,129 @@ async def _refresh_diagnostic_snapshot(hass, connection, binding):
     return snap, freshness, warning, coord
 
 
+async def _witness_readback(hass, connection, before, run, binding, coord):
+    evidence = {'state': 'unavailable'}
+    # These are only reads. Stop at the first changed partition, even if it
+    # is wrong; do not look for a later snapshot that might pass by chance.
+    for delay in (1, 3):
+        await sleep(delay)
+        try:
+            if _context(hass, connection) != binding:
+                return {'state': 'map_changed'}
+            after, freshness, _, current = await _refresh_diagnostic_snapshot(hass, connection, binding)
+            if current is not coord or after['flag'] != before['flag']:
+                return {'state': 'map_changed'}
+            if freshness != 'refreshed' or after['content'] is before['content']:
+                continue
+            check = await hass.async_add_executor_job(verify_witness_divide, before, after, run)
+            _source(hass, after)
+            if _context(hass, connection) != binding:
+                return {'state': 'map_changed'}
+            if check['state'] not in ('unchanged', 'unavailable'):
+                return check
+            if check['state'] == 'unchanged' or evidence['state'] != 'unchanged':
+                evidence = check
+        except Exception:
+            continue
+    return evidence
+
+
+async def _run_witness_divide(hass, connection, msg, saved, published, journal_store):
+    dispatch = msg['action'] == 'send'
+    if dispatch and (msg.get('confirmation') != WITNESS_CONFIRM or not msg.get('stamp')):
+        raise ValueError('Review the cut and explicitly confirm one Divide. No Divide was sent.')
+    binding = _context(hass, connection)
+    snap, freshness, warning, coord = await _refresh_diagnostic_snapshot(hass, connection, binding)
+    if freshness != 'refreshed':
+        raise ValueError(f'A fresh native map is required. No Divide was sent. {warning or "Refresh and review again."}')
+    if (msg['revision'] != saved.get('revision') or msg['signature'] != snap['context']['signature']
+            or msg['footprint'] != snap['footprint'].identity):
+        raise ValueError('The saved draft revision, map frame, or footprint changed. Reload. No Divide was sent.')
+    areas, floors = _choices(hass)
+    run = await hass.async_add_executor_job(prepare_witness_divide, snap, saved, published, areas,
+                                            msg['zone'], msg['point'])
+    device = coord.device
+
+    def guard(*, docked=True):
+        if (_context(hass, connection) != binding or docked and not _docked(hass, snap['selected'])
+                or _choices(hass) != (areas, floors)
+                or select_v1_coordinator(*_upstream(hass, snap['selected'])) is not coord
+                or coord.device is not device):
+            return False
+        _source(hass, snap)
+        return True
+
+    if not dispatch:
+        if not guard(docked=False):
+            raise ValueError('The robot, map, or Area catalog changed. Review again.')
+        return run.preview
+    if msg['stamp'] != run.preview['stamp']:
+        raise ValueError('The exact Divide or marked piece changed. Review again. No Divide was sent.')
+    if not guard():
+        raise ValueError('The robot must stay docked with the same map and Area assignments. No Divide was sent.')
+    api = await hass.async_add_executor_job(load_bindings)
+    session = connected_split_port(device, api)
+    if not session or (await probe_lan_status(device, api, require_docked=True)).state != 'matched':
+        raise ValueError('A docked vacuum did not confirm direct LAN status. No Divide was sent.')
+    evidence = await hass.async_add_executor_job(witness_journal, snap, run)
+    if not session[2]() or not guard():
+        raise ValueError('The docked robot, map or LAN session changed. No Divide was sent.')
+    summary = {key: run.preview[key] for key in ('draft_revision', 'segment', 'endpoints_mm', 'map_flag', 'map_index')}
+    pending = {**summary, 'state': 'pending'}
+    # Independent journal. Never overwrite the historical receipt, publish a
+    # target, change Space Cleaning gates, or reserve any later planned step.
+    await journal_store.async_save({'receipt': pending, 'baseline': evidence})
+    result, attempts, request_id = await send_lan_split(session, api, run.dry, guard)
+    if not attempts and result.status == 'not_sent':
+        await journal_store.async_save({})
+        return {**summary, **asdict(result), 'send_attempts': 0, 'readback': {'state': 'not_needed'}}
+    readback = await _witness_readback(hass, connection, snap, run, binding, coord)
+    receipt = {**summary, **asdict(result), 'state': 'complete', 'send_attempts': attempts,
+               'request_id': request_id, 'readback': readback}
+    await journal_store.async_save({'receipt': receipt, 'baseline': evidence})
+    return receipt
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): f'{DOMAIN}/room_layout/native_witness_divide',
+    vol.Required('build_id'): str,
+    vol.Required('action'): str,
+    vol.Required('revision'): int,
+    vol.Required('signature'): str,
+    vol.Required('footprint'): str,
+    vol.Required('zone'): str,
+    vol.Required('point'): list,
+    vol.Optional('stamp'): str,
+    vol.Optional('confirmation'): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def native_witness_divide(hass, connection, msg):
+    if msg['build_id'] != BUILD_ID or msg['action'] not in ('preview', 'send'):
+        connection.send_error(msg['id'], 'invalid_review', 'Reload the editor to review the first Divide. No Divide was sent.')
+        return
+    diagnostic_lock = hass.data[_DIAGNOSTIC_KEY]
+    lan_lock = hass.data[_LAN_RPC_KEY]
+    if diagnostic_lock.locked() or lan_lock.locked():
+        connection.send_error(msg['id'], 'divide_busy', 'Wait for the current native or LAN operation. This request sent no Divide.')
+        return
+    draft_store, draft_lock = hass.data[_DRAFT_KEY]
+    published_store, published_lock = hass.data[_KEY]
+    journal_store = hass.data[_WITNESS_STORE]
+    try:
+        # The repair route also takes diagnostics before draft and published.
+        async with diagnostic_lock, lan_lock, draft_lock, published_lock:
+            if await journal_store.async_load():
+                raise ValueError('A saved first-Divide attempt already exists. Reload the editor to inspect it; do not resend.')
+            saved = await draft_store.async_load() or {}
+            published = await published_store.async_load() or {}
+            result = await _run_witness_divide(hass, connection, msg, saved, published, journal_store)
+    except Exception as err:
+        _send_error(connection, msg, err)
+    else:
+        connection.send_result(msg['id'], result)
+
+
 async def _collect_native_diagnostics(hass, connection):
     binding = _context(hass, connection)
     snap, freshness, warning, coord = await _refresh_diagnostic_snapshot(hass, connection, binding)
@@ -864,7 +992,9 @@ async def robot_room_draft(hass, connection, msg):
                     regions = (published_layout if published else saved)['regions']
                     new_rooms = [] if published else saved.get('new_rooms', [])
                     await hass.async_add_executor_job(verify_robot_draft, fp, _draft_geometry(regions))
-                result = {'build_id': BUILD_ID, 'map_entity': context['map_entity'], 'signature': signature,
+                journal_store = hass.data.get(_WITNESS_STORE)
+                journal = (await journal_store.async_load() or {}) if journal_store else {}
+                result = {WITNESS_KEY: journal.get('receipt'), 'build_id': BUILD_ID, 'map_entity': context['map_entity'], 'signature': signature,
                           'revision': revision, 'stale': stale, 'regions': regions, 'new_rooms': new_rooms,
                           'published_revision': published_layout.get('revision', 0), 'published': published,
                           TEST_KEY: published_layout.get(TEST_KEY),

@@ -1101,3 +1101,63 @@ test('nearby endpoint review separates connected matches, segment checks and con
   assert.equal(e.regions,working);
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
+
+function witnessEditor(confirm){
+  const {e,calls}=draftEditor(confirm);
+  Object.assign(e,{_data:{signature:'frame',revision:5},regions:[{id:'dining',area_id:'dining',polygons:outline},
+    {id:'kitchen',area_id:'kitchen',polygons:clipped}],selected:'kitchen'});
+  const fields={segment:6,map_flag:0,map_index:2,draft_revision:5,room_names:['Dining','Kitchen'],marked_owner:'Kitchen',
+    endpoints_mm:[[1600,5300],[1700,5300]],piece:clipped,lines:[[{x:2,y:3},{x:5,y:3}]],detached_pieces:1,
+    grid_only:true,stamp:'reviewed'};
+  e._hass.callWS=async msg=>{
+    calls.push(msg);
+    if(msg.action==='preview')return fields;
+    if(msg.action==='send')return {state:'complete',segment:6,status:'accepted',send_attempts:1,
+      readback:{state:'split_observed',room_mapping:'grid_equivalent',
+        output_rooms:[{name:'Dining',segment:8},{name:'Kitchen',segment:6}],
+        marked_piece:{state:'wrong_output',segment:8,expected_room:'Kitchen'}}};
+    throw new Error(`unexpected action: ${msg.action}`);
+  };
+  return {e,calls,fields};
+}
+
+test('first Divide previews the clicked piece, requires confirmation, and shows actual IDs on misassignment',async()=>{
+  let confirm=false, dialog;
+  const {e,calls}=witnessEditor(message=>{dialog=message;return confirm;});
+  e._bindRobot();e._render();
+  assert.equal(e.q('witness-send').hidden,true);
+  e._markWitness();
+  await e._previewWitness({x:3,y:3});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].action,'preview');
+  assert.equal(calls[0].zone,'kitchen');
+  assert.match(e.q('witness-status').textContent,/N6.*Dining \/ Kitchen.*1600.*Kitchen outline.*yellow piece/);
+  assert.equal(e.q('witness-send').disabled,false);
+  await e._sendWitness();
+  assert.equal(calls.length,1);
+  assert.match(dialog,/ONE Divide.*N6 → Dining \/ Kitchen.*piece must belong to Kitchen/s);
+  confirm=true;
+  await e._sendWitness();
+  assert.equal(calls[1].confirmation,'SEND FIRST DIVIDE ONLY');
+  assert.equal(calls[1].stamp,'reviewed');
+  assert.equal(calls[1].action,'send');
+  assert.equal('endpoints_mm' in calls[1],false);
+  assert.match(e.q('witness-status').textContent,/not fully verified.*Dining N8.*N8, not the Kitchen output.*No Merge/);
+  assert.equal(e.q('witness-send').hidden,true);
+  await e._sendWitness();
+  assert.equal(calls.length,2);
+});
+
+test('saved pending receipt, unsaved changes and changing zones must not expose a send',async()=>{
+  const {e,calls}=witnessEditor();
+  e.dirty=true;e._markWitness();
+  assert.equal(e.mode,undefined);
+  e.dirty=false;e._markWitness();
+  await e._previewWitness({x:3,y:3});
+  e._robotPick('dining');
+  await e._sendWitness();
+  assert.equal(calls.length,1);
+  e._data.native_witness_divide={state:'pending'};e._render();
+  assert.equal(e.q('witness-mark').disabled,true);
+  assert.match(e.q('witness-status').textContent,/Do not resend/);
+});
