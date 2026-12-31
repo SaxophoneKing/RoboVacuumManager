@@ -46,6 +46,22 @@ def _ownership(sides, owners, groups, *, split_only=False):
                            for i, patch in enumerate(halves)]
 
 
+def grid_evidence(trace):
+    """Keep comparison counts and one example cell per kind, not an entire raster."""
+    evidence = {}
+    for source, key in (('published_grid_comparison', 'unrounded'), ('grid_comparison', 'rounded')):
+        if (grid := trace.get(source)) is None:
+            continue
+        output = {name: grid[name] for name in ('status','reason','compared','changed','ambiguous','partial') if name in grid}
+        cells = {}
+        for mark in grid.get('marks', []):
+            cells.setdefault(mark['kind'], {k: mark[k] for k in ('row', 'column')})
+        if cells:
+            output['examples'] = cells
+        evidence[key] = output
+    return evidence
+
+
 def rejection_samples(samples, total, budget):
     """Serialize evidence separately from acceptance and the plan-overlay budget."""
     def overlay(geom, kind, row):
@@ -75,6 +91,10 @@ def rejection_samples(samples, total, budget):
                 row['rounded'] = trace['endpoints']
             if trace.get('cell'):
                 row['cell'] = trace['cell']
+            if (grid := grid_evidence(trace)):
+                row['grid_evidence'] = grid
+        if 'rounding_review' in sample:
+            row['rounding_review'] = sample['rounding_review']
         try:
             if conditional is not None:
                 for number, shape, owner, cells in sample['detached_inventory']:

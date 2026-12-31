@@ -1,5 +1,5 @@
 """Test finite strokes from published native-map transitions; no device operations."""
-from itertools import combinations
+from itertools import combinations, product
 from math import ceil, floor, hypot
 
 import numpy as np
@@ -154,6 +154,33 @@ def _rounded_stroke(stroke, frame):
     return None if ends is None else _stroke_from_robot_mm(ends, frame)
 
 
+def nearby_endpoint_pairs(core, stroke, frame):
+    """Order nearby encodings; no candidate can move an encoded coordinate by >1 mm."""
+    base = _robot_endpoints_mm(stroke, frame)
+    if base is None:
+        return []
+    (ax, ay), (bx, by) = tuple(to_robot(stroke, frame).coords)
+    dx, dy = bx-ax, by-ay
+
+    def rank(ends):
+        # Prefer endpoints on/outside the connected floor, then strokes that
+        # stay close to the original axis. These are ordering rules, not checks.
+        line = _stroke_from_robot_mm(ends, frame)
+        inside = sum(bool(contains_xy(core, x, y)) for x, y in line.coords)
+        drift = max(abs(dx*(y-ay) - dy*(x-ax)) for x,y in ends)
+        movement = sum((a-b)**2 for p,q in zip(ends, base, strict=True) for a,b in zip(p,q, strict=True))
+        return inside, round(drift, 9), movement, ends
+
+    variants = []
+    for a,b,c,d in product((0,-1,1), repeat=4):
+        if not (a or b or c or d):
+            continue
+        ends = ((base[0][0]+a, base[0][1]+b), (base[1][0]+c, base[1][1]+d))
+        if ends[0] != ends[1] and all(0 <= v <= 65535 for end in ends for v in end):
+            variants.append(ends)
+    return sorted(variants, key=rank)
+
+
 def _grid_check(core, parts, strokes, frame, budget):
     """Check actual output polygons and finite strokes, not infinite half-planes."""
     _, _, width, height, pitch = frame
@@ -236,8 +263,8 @@ def _grid_reference(core, desired, owners, groups, stroke, frame, budget):
 
 
 def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_sides=False,
-                  allow_grid_preview=False, rejected_sides=None):
-    """Assess an exact divide or an explicitly enabled read-only grid preview."""
+                  allow_grid_preview=False, rejected_sides=None, probe_endpoints=None):
+    """Assess the published stroke and its encoding (or a read-only endpoint probe)."""
     if trace is None:
         trace = start_stroke_trace(stroke)
 
@@ -286,7 +313,11 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
                 return reject('crosses_area')
         trace.update(published_groups=groups, published_side_piece_counts=published_counts)
         operation = 'round_endpoints'
-        rounded = _rounded_stroke(stroke, frame)
+        if probe_endpoints is None:
+            rounded = _rounded_stroke(stroke, frame)
+        else:
+            # Keep the published finite stroke and target comparison fixed.
+            rounded = _stroke_from_robot_mm(probe_endpoints, frame)
         if rounded is None:
             return reject('invalid_coordinates')
         trace.update(stage='rounded', endpoints=[{'x': x, 'y': y} for x, y in rounded.coords],
