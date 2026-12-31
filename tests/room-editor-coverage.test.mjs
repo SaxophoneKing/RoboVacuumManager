@@ -36,7 +36,7 @@ const clipped=[[[{x:0,y:0},{x:4,y:0},{x:4,y:6},{x:0,y:6}]]];
 function draftEditor(confirm,timers) {
   const e=editor(confirm,timers),nodes=new Map(),calls=[];
   Object.assign(e,{_data:{signature:'frame',revision:0},_size:[12,10],
-    _source:{identity:'footprint',outline,unresolved:0,surfaceId:'scan'},regions:[],newRooms:[],points:[],undo:[],dirty:false});
+    _source:{identity:'footprint',outline,unresolved:0},regions:[],newRooms:[],points:[],undo:[],dirty:false});
   e.q=id=>{
     if(!nodes.has(id))nodes.set(id,Object.assign(new FakeElement(id),{
       toggleAttribute(key,on){this[key]=on;},focus(){},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},
@@ -57,6 +57,8 @@ function draftEditor(confirm,timers) {
       source:{image:'QQ==',size:[12,10],identity:'footprint',unresolved:0,surface_id:'scan',outline}};
     if(msg.action==='start')return {regions:seed};
     if(msg.action==='divide')return {choices};
+    if(msg.action==='assign_detached')return {segment:6,piece:clipped,choices:[{id:'detached',lines:[],
+      changes:[{...seed[0],polygons:clipped},{...seed[1],polygons:outline}]}]};
     if(msg.action==='merge')return {choices:[{id:'merge',lines:[],changes:[seed[0]]}]};
     if(msg.action==='areas')return {areas,floors};
     if(msg.action==='save'){saved={regions:msg.regions,new_rooms:msg.new_rooms};return {revision:++revision,...saved};}
@@ -84,7 +86,8 @@ test('robot draft is separate, preview requires explicit choice, undo restores a
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls.at(-1).first,'robot-1');
   assert.equal(calls.at(-1).new_id,'zone-3');
-  assert.equal(calls.at(-1).surface_id,'scan');
+  assert.equal('surface_id' in calls.at(-1),false);
+  assert.doesNotMatch(e.assets,/Carpet transition|Surface transition line/);
   assert.equal(JSON.stringify(calls.at(-1).points),'[[3,0],[3,6]]');
   assert.equal(e.regions,seed);
   assert.equal(e.pending.choice,0);
@@ -106,6 +109,37 @@ test('robot draft is separate, preview requires explicit choice, undo restores a
   assert.equal(e._data.revision,1);
   assert.ok(calls.every(c=>c.type.endsWith('/robot_draft')&&!('sync_native' in c)));
   assert.equal(calls.find(c=>c.action==='save').new_rooms.length,0);
+});
+
+test('detached transfer highlights a whole piece, requires Apply, keeps Areas, supports undo and saves only locally',async()=>{
+  const {e,calls}=draftEditor();
+  e._bindRobot();await e._loadRobot();await e._startRobotDraft();await e._showAssignments();
+  e._assignArea('robot-2','hall');e._assignArea('robot-1','kitchen');e.q('edit-divisions').onclick();
+  const old=e.regions;
+  assert.match(e.q('robot-zones').children[0].textContent,/Kitchen/);
+  e.q('robot-assign_detached').onclick();
+  assert.match(e.q('status').textContent,/Kitchen/);
+  e.q('map').onclick({point:{x:2,y:1}});
+  await new Promise(resolve=>setImmediate(resolve));
+  const request=calls.at(-1);
+  assert.equal(request.action,'assign_detached');
+  assert.equal(request.first,'robot-1');
+  assert.equal(JSON.stringify(request.point),'[2,1]');
+  assert.ok(request.regions.every(r=>r.area_id===null));
+  assert.equal(e.regions,old);
+  assert.match(e.q('robot-review-detail').textContent,/N6.*Kitchen.*does not edit the vacuum/);
+  assert.equal(e.q('sketch').children.at(-1).attributes.fill,'#ffdf4d');
+  assert.equal(e.q('robot-save').disabled,true);
+  e.q('robot-cancel').onclick();assert.equal(e.regions,old);
+  await e._proposeRobot('assign_detached',{point:[2,1]});e.q('robot-apply').onclick();
+  assert.equal(e.regions[0].area_id,'kitchen');assert.equal(e.regions[1].area_id,'hall');
+  assert.equal(e.regions[0].polygons,clipped);
+  e.q('robot-undo').onclick();assert.equal(e.regions,old);
+  await e._proposeRobot('assign_detached',{point:[2,1]});e.q('robot-apply').onclick();
+  await e._saveRobot();await e._loadRobot();
+  assert.equal(e.regions[0].area_id,'kitchen');assert.equal(e.regions[0].polygons,clipped);
+  assert.equal(e.regions[1].area_id,'hall');
+  assert.ok(calls.every(c=>!['publish','native_divide_test'].includes(c.action)));
 });
 
 test('merge does not apply on selection and cancellation leaves both zones unchanged',async()=>{

@@ -3,14 +3,14 @@ from math import dist, hypot
 
 from shapely import intersection
 from shapely.errors import GEOSException
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import split
 
 from .native_area_links import _native
 from .room_coverage import Region, _GRID, _join, _polygon_cut, _polygons, analyze
-from .room_layout import MAX_REGIONS, _identifier, shape_of, validate_layout
+from .room_layout import MAX_REGIONS, _identifier, shape_of, shape_rings, validate_layout
 from .room_operations import serialize_region
-from .room_surface import _lines, _straight
+from .room_surface import _lines
 
 
 def _same(a, b):
@@ -150,38 +150,6 @@ def _cut(fp, shape, line):
     return [left, right], [_xy(xy(t)) for t in (min(visible), max(visible))]
 
 
-def _nearby_surface(fp, shape, drawn):
-    """Offer at most one nearby straight carpet transition; otherwise keep the drawing."""
-    if fp.surface is None or fp.surface.is_empty:
-        return None
-    cell = fp.frame[-1]
-    band = drawn.buffer(cell*2, cap_style='flat')
-    local = fp.surface.intersection(band).intersection(shape)
-    a, b = drawn.coords
-    ux, uy = (b[0]-a[0])/drawn.length, (b[1]-a[1])/drawn.length
-    fits = []
-    for edge in _lines(local):
-        length = edge.length
-        if length < max(cell*2, drawn.length*.30):
-            continue
-        samples = [edge.interpolate(i/14, normalized=True).coords[0] for i in range(15)]
-        fit = _straight(samples, cell)
-        if fit.length < max(cell*1.5, drawn.length*.27) or any(fit.distance(edge.interpolate(i/14, normalized=True)) > cell for i in range(15)):
-            continue
-        p, q = fit.coords
-        vx, vy = (q[0]-p[0])/fit.length, (q[1]-p[1])/fit.length
-        alignment = ux*vx + uy*vy
-        if abs(alignment) < .97:
-            continue
-        if alignment < 0:
-            vx, vy = -vx, -vy
-        ends = [tuple(p[i]+v*((x-p[0])*vx+(y-p[1])*vy) for i, v in enumerate((vx, vy))) for x, y in (a, b)]
-        shift = max(dist(x, y) for x, y in zip(ends, (a, b)))
-        if cell*.10 < shift <= 2*cell:
-            fits.append((shift, -fit.length, tuple(ends)))
-    return LineString(min(fits)[2]) if fits else None
-
-
 def _nearby_native(fp, shape, drawn, parts, native):
     """Compare an exact original boundary only if it is a local alternative."""
     cell = fp.frame[-1]
@@ -233,14 +201,6 @@ def preview(fp, raw, action, first, other=None, points=None, new_id=None, *, nat
     drawn = _axis(fp, points)
     parts, line = _cut(fp, shape, drawn)
     choices = [option('drawn', parts, [line])]
-    try:
-        surface = _nearby_surface(fp, shape, drawn)
-        if surface is not None:
-            alt, edge = _cut(fp, shape, surface)
-            if not _same(alt[0], parts[0]):
-                choices.append(option('surface', alt, [edge]))
-    except (ValueError, GEOSException):
-        pass  # Optional alternatives must pass the same checks as the drawing.
     if native:
         try:
             original = _nearby_native(fp, shape, LineString([(p['x'], p['y']) for p in line]), parts, native)
@@ -250,3 +210,49 @@ def preview(fp, raw, action, first, other=None, points=None, new_id=None, *, nat
         except (ValueError, GEOSException):
             pass
     return {'choices': choices}
+
+
+def preview_detached_transfer(snapshot, raw, target, coordinate):
+    """Assign an entire detached native component in the local draft only."""
+    fp = snapshot['footprint']
+    by_id = verified(fp, raw)
+    if target not in by_id:
+        raise ValueError('Select the destination zone first.')
+    if (not isinstance(coordinate, list) or len(coordinate) != 2 or any(
+            type(v) not in (int, float) or not 0 <= v <= bound
+            for v, bound in zip(coordinate, fp.size, strict=True))):
+        raise ValueError('Select a point inside the detached piece on the map.')
+    point = Point(coordinate)
+    native = _native(snapshot)
+    hits = [(key, shape) for key, shape in native.items() if shape.covers(point)]
+    if len(hits) != 1:
+        raise ValueError('Select inside one verified native floor piece, away from its edge.')
+    segment, shape = hits[0]
+    parts = list(_polygons(shape))
+    matches = [part for part in parts if part.contains(point)]
+    if len(matches) != 1:
+        raise ValueError('Select inside one verified native floor piece, away from its edge.')
+    piece = matches[0]
+    if not any(other.area > piece.area for other in parts):
+        raise ValueError('Choose a smaller detached piece, not a main component of the native segment.')
+    if not _polygon_cut(piece, by_id[target]).area:
+        raise ValueError('The destination zone already owns the entire piece.')
+
+    changes = {}
+    for key, area in by_id.items():
+        if key == target:
+            updated = _join([area, piece])
+        elif intersection(area, piece, grid_size=_GRID).area:
+            updated = _polygon_cut(area, piece)
+            if not updated.area:
+                raise ValueError('This would empty a draft zone. Review a Merge instead.')
+        else:
+            continue
+        changes[key] = serialize_region(Region(key, None, updated))
+    checked = verified(fp, [changes.get(r['id'], r) for r in raw])
+    if _polygon_cut(piece, checked[target]).area or any(
+            not _same(_polygon_cut(area, piece), _polygon_cut(checked[key], piece))
+            for key, area in by_id.items() if key in changes):
+        raise ValueError('The whole piece could not be transferred without changing other floor.')
+    return {'segment': segment, 'piece': shape_rings(piece),
+            'choices': [{'id': 'detached', 'lines': [], 'changes': list(changes.values())}]}

@@ -1,7 +1,7 @@
 """Administrator room editor backed by the cached Roborock map and local storage."""
 from asyncio import Lock, sleep, timeout
 from base64 import b64encode
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import hashlib
 import json
 import logging
@@ -26,6 +26,7 @@ from .roborock_lan_probe import LanProbeResult, load_bindings, probe_lan_status
 from .roborock_lan_split import connected_split_port, send_lan_split
 from .robot_room_draft import (
     prepare_assigned as prepare_robot_assignments,
+    preview_detached_transfer,
     prepare_save as prepare_robot_draft, preview as preview_robot_draft,
     seed as seed_robot_draft, verified as verify_robot_draft,
 )
@@ -832,7 +833,7 @@ def _check_robot_publish(fp, saved, areas, floors):
     vol.Optional('other'): str,
     vol.Optional('points'): list,
     vol.Optional('new_id'): str,
-    vol.Optional('surface_id'): str,
+    vol.Optional('point'): list,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -869,7 +870,7 @@ async def robot_room_draft(hass, connection, msg):
                           TEST_KEY: published_layout.get(TEST_KEY),
                           'live_divide_enabled': LIVE_DIVIDE_ENABLED,
                           'source': {'size': list(fp.size), 'identity': fp.identity, 'unresolved': fp.unresolved,
-                                     'surface_id': fp.surface_id, 'outline': shape_rings(fp.shape),
+                                     'outline': shape_rings(fp.shape),
                                      'image': b64encode(fp.png).decode('ascii')}}
             else:
                 if msg.get('signature') != signature or msg.get('footprint') != fp.identity:
@@ -883,16 +884,13 @@ async def robot_room_draft(hass, connection, msg):
                 elif action in ('divide', 'merge'):
                     def propose():
                         native = _native(snap) if action == 'divide' and not fp.unresolved else None
-                        # Map/footprint can stay the same when the carpet scan changes.
-                        # Refresh before comparing alternatives against a different scan.
-                        if msg.get('surface_id') != fp.surface_id and action == 'divide':
-                            current = replace(fp, surface=None)
-                        else:
-                            current = fp
-                        return preview_robot_draft(current, msg.get('regions'), action, msg.get('first'),
+                        return preview_robot_draft(fp, msg.get('regions'), action, msg.get('first'),
                                                    msg.get('other'), msg.get('points'), msg.get('new_id'), native=native)
 
                     result = await hass.async_add_executor_job(propose)
+                elif action == 'assign_detached':
+                    result = await hass.async_add_executor_job(
+                        preview_detached_transfer, snap, msg.get('regions'), msg.get('first'), msg.get('point'))
                 elif action == 'save':
                     raw, new_rooms = msg.get('regions'), msg.get('new_rooms', [])
                     if new_rooms or isinstance(raw, list) and any(isinstance(r, dict) and r.get('area_id') is not None for r in raw):

@@ -7,7 +7,6 @@ const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(
 const tuple = p => `${p.x},${p.y}`;
 const option = (value,label) => new Option(label,value);
 const pathOf = polygons => polygons.map(poly=>poly.map(ring=>`M ${ring.map(tuple).join(' L ')} Z`).join(' ')).join(' ');
-const SURFACE_COLOR = '#52e4ff';
 const internalNumber = id => Number(id.match(/^(?:robot|zone)-(\d{1,12})$/)?.[1])||0;
 const FIRST_EDIT_CHECKS = {
   grid_detached_unresolved:'Grid preview blocked: at least one detached piece cannot be kept whole with its published Space',
@@ -115,6 +114,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <div class="tools">
             <button id="robot-start" class="primary">Start from robot map</button>
             <button id="robot-divide">Divide</button><button id="robot-merge">Merge</button>
+            <button id="robot-assign_detached">Assign detached piece</button>
             <button id="robot-undo">Undo</button><button id="robot-save" class="primary">Save draft</button>
             <button id="robot-refresh">Refresh map</button><button id="robot-reload">Reload saved draft</button>
           </div>
@@ -252,7 +252,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         </dialog>
       </main>`;
     this.regions=[];this.newRooms=[];this.undo=[];this.points=[];this._mounted=false;
-    this.q('workspace-help').textContent='Start from the cached Roborock map, correct the rooms with Divide and Merge, then assign Home Assistant Areas. Nothing changes on the robot.';
+    this.q('workspace-help').textContent='Start from the cached Roborock map, edit rooms in the draft, then assign Home Assistant Areas. Nothing changes on the robot.';
     this._bindRobot();this._render();
   }
   q(id){return this.shadowRoot.getElementById(id);}
@@ -313,7 +313,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(this._showNativeLine)this.q('map').scrollIntoView?.({block:'nearest'});
     };
     this.q('robot-start').onclick=()=>void this._startRobotDraft();
-    for(const id of ['divide','merge'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
+    for(const id of ['divide','merge','assign_detached'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
     this.q('robot-cancel').onclick=()=>this._cancelRobot();
     this.q('robot-apply').onclick=()=>this._applyRobot();
     this.q('robot-undo').onclick=()=>{
@@ -336,7 +336,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('assign-areas').onclick=()=>void this._showAssignments();
     this.q('edit-divisions').onclick=()=>{
       if(this._busy||this._loading||this.review)return;
-      this.assigning=false;this._setStatus('Select a room, then Divide or Merge.');this._render();
+      this.assigning=false;this._setStatus('Select a zone and choose a draft editing tool.');this._render();
     };
     this.q('review-layout').onclick=()=>{
       if(!this._publishable())return;
@@ -380,7 +380,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(!matchesSize(source.size,size)||!size.every(n=>n>0&&n<=20000))throw new Error('The cached PNG and robot floor grid do not align.');
       this._installMap(url,size);url=null;
       this._data={...data,source:undefined,regions:undefined};
-      this._source={identity:source.identity,outline:source.outline,unresolved:source.unresolved,surfaceId:source.surface_id};
+      this._source={identity:source.identity,outline:source.outline,unresolved:source.unresolved};
       this._needsRefresh=false;
       if(!retain){
         this.regions=data.regions;this.newRooms=data.new_rooms||[];this.dirty=false;this.undo=[];
@@ -434,7 +434,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(!this._robotReady()||this.assigning||!this._chosen()||this.mode||this.pending)return;
     this.mode=kind;this.points=[];
     this._setStatus(kind==='divide'?'Mark two ends across the selected zone. Extend to its outside edges; it is OK to cross walls or obstacles between the ends.':
-      'Select the second zone on the map or in the list, then review the merge.');
+      kind==='merge'?'Select the second zone on the map or in the list, then review the merge.':
+        `Click inside the detached floor piece to assign it to ${this._zoneCaption(this._chosen())}.`);
     this._render();
   }
   _robotPick(id){
@@ -452,9 +453,9 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this.mode==='divide'){
       if(!this.points.length){this.points=[p];this._setStatus('Now mark the other end of the dividing line.');this._render();}
       else void this._proposeRobot('divide',{points:[this.points[0],p].map(v=>[v.x,v.y]),
-        new_id:`zone-${Math.max(...this.regions.map(r=>internalNumber(r.id)))+1}`,
-        ...(this._source.surfaceId&&{surface_id:this._source.surfaceId})});
-    }else this._robotPick(e.target.dataset?.region);
+        new_id:`zone-${Math.max(...this.regions.map(r=>internalNumber(r.id)))+1}`});
+    }else if(this.mode==='assign_detached')void this._proposeRobot('assign_detached',{point:[p.x,p.y]});
+    else this._robotPick(e.target.dataset?.region);
   }
   async _proposeRobot(kind,extra){
     if(!this._robotReady()||!this._chosen()||this.pending)return;
@@ -464,9 +465,11 @@ class VacuumManagerRoomEditor extends HTMLElement {
       const result=await this._robotRequest(kind,{first,regions,...extra});
       return ()=>{
         this.points=[];this.mode=null;
-        this.pending={kind,first,other:extra.other,choices:result.choices,choice:0,separate:result.separate_pieces};
+        this.pending={kind,first,other:extra.other,choices:result.choices,choice:0,separate:result.separate_pieces,
+          piece:result.piece,segment:result.segment};
         this._setStatus(kind==='divide'?'Review the two sides. Nothing changes until you apply a division.':
-          'Review the combined zone. Nothing changes until you apply the merge.');
+          kind==='merge'?'Review the combined zone. Nothing changes until you apply the merge.':
+            'Verify the yellow highlight covers the entire piece you want. This only changes the Home Assistant draft.');
       };
     });
   }
@@ -475,6 +478,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
     const {first,other,choices,choice}=this.pending;
     const next=choices[choice].changes;
     this._rememberRobot();
+    if(this.pending.kind==='assign_detached'){
+      const byId=new Map(next.map(r=>[r.id,r.polygons]));
+      this.regions=this.regions.map(r=>byId.has(r.id)?{...r,polygons:byId.get(r.id)}:r);
+      this.dirty=true;this._cancelRobot('Detached piece assigned in the draft. Area assignments are unchanged. Save the draft before checking the native sequence.');
+      return;
+    }
     this.regions=[...this.regions.flatMap(r=>r.id===first?next.slice(0,1):r.id===other?[]:[r]),...next.slice(1)];
     const reassigned=this.undo.at(-1).regions.some(r=>(r.id===first||r.id===other)&&r.area_id);
     this.newRooms=this._usedPlans();
@@ -495,6 +504,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
   _zoneTitle(zone,index){
     return `Zone ${index+1}${zone.id==='robot-unlabeled'?' (unlabeled at import)':''}`;
   }
+  _zoneCaption(zone,index=this.regions.indexOf(zone)){
+    const title=this._zoneTitle(zone,index), area=this._knownArea(zone.area_id);
+    return area?`${title} · ${area.name}`:title;
+  }
   _renderRobot(){
     const ready=this._robotReady(), review=this.pending, tools=ready&&!this.mode&&!review&&!this.review;
     const geometry=tools&&!this.assigning;
@@ -507,7 +520,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('robot-start').disabled=!geometry;
     this.q('robot-divide').disabled=!geometry||!select||this.regions.length>=48;
     this.q('robot-merge').disabled=!geometry||!select||this.regions.length<2;
-    for(const id of ['divide','merge'])this.q(`robot-${id}`).setAttribute('aria-pressed',String(this.mode===id));
+    this.q('robot-assign_detached').disabled=!geometry||!select||this.regions.length<2;
+    for(const id of ['divide','merge','assign_detached'])this.q(`robot-${id}`).setAttribute('aria-pressed',String(this.mode===id));
     this.q('robot-undo').disabled=!tools||!this.undo.length;
     this.q('robot-save').disabled=!tools||!this.dirty||!this.regions.length;
     this.q('robot-refresh').disabled=this._loading||this._busy||Boolean(this.mode||review||this.review);
@@ -518,7 +532,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
     this.q('robot-apply').disabled=!ready||!review;
     const picks=this.q('robot-picks'), list=this.q('robot-zones');
     picks.replaceChildren();list.replaceChildren();
-    if(review){
+    if(review?.kind==='assign_detached'){
+      this.q('robot-review-title').textContent='Review detached piece assignment';
+      this.q('robot-review-detail').textContent=`Assign the yellow piece from Roborock segment N${review.segment} to ${this._zoneCaption(this._chosen())}. `+
+        'Existing Area assignments stay attached to their zones. This does not edit the vacuum.';
+      this.q('robot-apply').textContent='Assign piece in draft';
+    }else if(review){
       this.q('robot-review-title').textContent=review.kind==='divide'?'Review division':'Review merge';
       this.q('robot-review-detail').textContent=review.kind==='merge'?(review.separate?
         'One zone will own all the highlighted pieces. No floor will be added between them.':'The shared divider will be removed in the draft.'):
@@ -526,7 +545,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         'The line produces two zones, which may each contain more than one piece of floor.';
       if(review.choices.length>1)for(const [index,choice] of review.choices.entries()){
         const button=document.createElement('button');button.type='button';
-        button.textContent={drawn:'Drawn line',surface:'Carpet transition',robot:'Original robot divider'}[choice.id];
+        button.textContent={drawn:'Drawn line',robot:'Original robot divider'}[choice.id];
         button.setAttribute('aria-pressed',String(review.choice===index));button.disabled=!ready;
         button.onclick=()=>{review.choice=index;this._render();this.q('robot-picks').children[index]?.focus();};picks.append(button);
       }
@@ -534,14 +553,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
     }
     for(const [index,zone] of this.regions.entries()){
       const button=document.createElement('button');button.type='button';button.dataset.zoneId=zone.id;
-      button.textContent=this._zoneTitle(zone,index);
+      button.textContent=this._zoneCaption(zone,index);
       button.setAttribute('aria-pressed',String(zone.id===this.selected));
-      button.disabled=!ready||Boolean(review||this.review)||this.mode==='divide'||this.mode==='merge'&&zone.id===this.selected;
+      button.disabled=!ready||Boolean(review||this.review)||this.mode==='divide'||this.mode==='assign_detached'||this.mode==='merge'&&zone.id===this.selected;
       button.onclick=()=>{this._robotPick(zone.id);(this.assigning?this.q(`assign-${zone.id}`):this.q('robot-zones').children[index])?.focus();};list.append(button);
     }
     this.q('robot-zone-list').hidden=!this.regions.length;
     this.q('map').toggleAttribute('hidden',!this._size);
-    this.q('map').dataset.drawing=String(this.mode==='divide');
+    this.q('map').dataset.drawing=String(this.mode==='divide'||this.mode==='assign_detached');
     this._drawRobot();
   }
   _drawRobot(){
@@ -553,21 +572,26 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this._source.unresolved||this._needsRefresh)rim.setAttribute('stroke','#e69f00');
     rim.setAttribute('stroke-dasharray','3 3');floor.append(rim);
     const pending=this.pending, choice=pending?.choices[pending.choice];
+    const transfer=pending?.kind==='assign_detached', changed=new Map(transfer?choice.changes.map(r=>[r.id,r.polygons]):[]);
     const selectedNative=this._showNativeLine&&this._canShowNativeLine();
     const trial=this._canInspectNativeGeometry()&&(this._nativeTrial||
       (selectedNative&&this._nativeReport.first_edit.candidate.trace));
     if(trial)this._drawNativeTrial(trial,sketch);
     else if(selectedNative)for(const line of this._nativeReport.first_edit.candidate.lines){
-      sketch.append(this._surfaceLine(line,'#202020',6,false),this._surfaceLine(line,'#ffcc40',3,true));
+      sketch.append(this._mapLine(line,'#202020',6,false),this._mapLine(line,'#ffcc40',3,true));
     }
     for(const [i,r] of this.regions.entries()){
-      if(pending&&(r.id===pending.first||r.id===pending.other))continue;
-      const selected=r.id===this.selected,el=this._path(r.polygons,COLORS[i%COLORS.length],pending?'.20':selected?'.56':'.35',selected);
+      if(pending&&!transfer&&(r.id===pending.first||r.id===pending.other))continue;
+      const polygons=changed.get(r.id)||r.polygons;
+      const selected=r.id===this.selected,el=this._path(polygons,COLORS[i%COLORS.length],pending&&!transfer?'.20':selected?'.56':'.35',selected);
       el.dataset.region=r.id;rooms.append(el);
-      const area=this.assigning&&this._knownArea(r.area_id);
-      this._label(r.polygons,area?`${i+1} · ${area.name}`:String(i+1),rooms,.04);
+      const area=this._knownArea(r.area_id);
+      this._label(polygons,area?`${i+1} · ${area.name}`:String(i+1),rooms,.04);
     }
-    if(choice){
+    if(transfer){
+      const piece=this._path(pending.piece,'#ffdf4d','.50',false);
+      piece.setAttribute('stroke-width','3');sketch.append(piece);
+    }else if(choice){
       const first=this.regions.findIndex(r=>r.id===pending.first);
       for(const [i,r] of choice.changes.entries()){
         rooms.append(this._path(r.polygons,COLORS[(first+i)%COLORS.length],'.64',i===0));
@@ -575,16 +599,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       for(const item of pending.choices){
         if(item===choice)continue;
-        const color=item.id==='robot'?'#ff79da':item.id==='surface'?SURFACE_COLOR:'#fff';
-        for(const line of item.lines)sketch.append(this._surfaceLine(line,color,2,true));
+        const color=item.id==='robot'?'#ff79da':'#fff';
+        for(const line of item.lines)sketch.append(this._mapLine(line,color,2,true));
       }
       for(const line of choice.lines){
-        const color=choice.id==='robot'?'#ff79da':choice.id==='surface'?SURFACE_COLOR:'#fff';
-        sketch.append(this._surfaceLine(line,'#202020',6,false),this._surfaceLine(line,color,3,false));
+        const color=choice.id==='robot'?'#ff79da':'#fff';
+        sketch.append(this._mapLine(line,'#202020',6,false),this._mapLine(line,color,3,false));
       }
     }
     if(this.mode==='divide'&&this.points.length){
-      const guide=this._surfaceLine([],'white',2,true);guide.setAttribute('data-draw-guide','');sketch.append(guide);
+      const guide=this._mapLine([],'white',2,true);guide.setAttribute('data-draw-guide','');sketch.append(guide);
     }
     for(const p of this.points){
       const dot=svg('circle');dot.setAttribute('cx',p.x);dot.setAttribute('cy',p.y);
@@ -612,13 +636,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       'stroke-width':span*.005,'paint-order':'stroke','text-anchor':'middle','pointer-events':'none'}))text.setAttribute(k,v);
     text.textContent=label;return text;
   }
-  _surfaceLine(points,color,width,dashed,id){
+  _mapLine(points,color,width,dashed){
     const line=svg('polyline');
     for(const [k,v] of Object.entries({points:points.map(tuple).join(' '),fill:'none',stroke:color,
       'stroke-width':width,'stroke-linecap':'round','stroke-linejoin':'round','vector-effect':'non-scaling-stroke',
-      'pointer-events':id?'stroke':'none'}))line.setAttribute(k,v);
+      'pointer-events':'none'}))line.setAttribute(k,v);
     if(dashed)line.setAttribute('stroke-dasharray','6 4');
-    if(id){line.dataset.surface=id;line.style.cursor='pointer';}
     return line;
   }
 
@@ -1053,8 +1076,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(outline?.length)layers.append(this._path(outline,'#00d5ee','0',false));
     if(overlay?.blocker?.polygons.length)layers.append(this._path(overlay.blocker.polygons,'#ff8a33','.62',true));
     if(overlay?.step)for(const line of overlay.step.lines){
-      layers.append(this._surfaceLine(line,'#202020',6,false),
-        this._surfaceLine(line,overlay.step.kind==='divide'?'#58e9ff':'#ffd464',3,false));
+      layers.append(this._mapLine(line,'#202020',6,false),
+        this._mapLine(line,overlay.step.kind==='divide'?'#58e9ff':'#ffd464',3,false));
     }
     if(overlay?.rejection){
       const trial=overlay.rejection;
@@ -1080,10 +1103,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
           labels.push(this._mapLabel(center,`C${part.number}`,span,.028));
         }
       }
-      if(trial.stroke)layers.append(this._surfaceLine(trial.stroke,'#202020',6,false),this._surfaceLine(trial.stroke,'#fff',3,true));
-      if(trial.rounded)layers.append(this._surfaceLine(trial.rounded,'#67e8f9',2,false));
-      if(overlay.roundingLine)layers.append(this._surfaceLine(overlay.roundingLine,'#4ade80',2,true));
-      for(const line of trial.crossings||[])layers.append(this._surfaceLine(line,'#fb535c',4,false));
+      if(trial.stroke)layers.append(this._mapLine(trial.stroke,'#202020',6,false),this._mapLine(trial.stroke,'#fff',3,true));
+      if(trial.rounded)layers.append(this._mapLine(trial.rounded,'#67e8f9',2,false));
+      if(overlay.roundingLine)layers.append(this._mapLine(overlay.roundingLine,'#4ade80',2,true));
+      for(const line of trial.crossings||[])layers.append(this._mapLine(line,'#fb535c',4,false));
       const grid=trial.detached?.cell_marks;
       for(const mark of grid?.marks||[]){
         const color=mark.kind==='ambiguous'?'#f97316':'#a3e635';
@@ -1562,8 +1585,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
     return legend.join(' ');
   }
   _drawNativeTrial(trial,sketch){
-    sketch.append(this._surfaceLine(trial.endpoints,'#202020',6,false),this._surfaceLine(trial.endpoints,'#fff',3,true));
-    for(const span of trial.crossings)sketch.append(this._surfaceLine(span,'#ffcc40',4,false));
+    sketch.append(this._mapLine(trial.endpoints,'#202020',6,false),this._mapLine(trial.endpoints,'#fff',3,true));
+    for(const span of trial.crossings)sketch.append(this._mapLine(span,'#ffcc40',4,false));
     const differenceLegend=this._drawNativeDifferences(trial,sketch);
     const radius=Math.min(...this._size)*.012;
     for(const [i,p] of trial.endpoints.entries()){
