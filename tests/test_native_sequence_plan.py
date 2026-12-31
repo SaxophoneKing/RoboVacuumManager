@@ -5,7 +5,7 @@ from types import SimpleNamespace as S
 import unittest
 from unittest.mock import patch
 
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 from test_roborock_coverage_adapter import adapter  # initializes synthetic integration package
@@ -382,6 +382,87 @@ class NativeSequencePlanTests(unittest.TestCase):
         report = run([box(0, 0, 10, 24), box(10, 0, 24, 24)], {6:box(0, 0, 24, 24)})
         self.assertEqual(report['state'], 'blocked')
         self.assertEqual(report['blockers'][0]['checks'][0]['reason'], 'grid_tie')
+
+    def test_nearby_encodings_recover_rounded_grid_tie_without_promoting_a_step(self):
+        seam = 9.984  # nearest mm lands on x=10, a column of native cell centres
+        targets = [box(0,0,seam,24), box(seam,0,24,24)]
+        native = {5:unary_union(targets)}
+        report = run(targets, native)
+        trial, = report['blockers'][0]['rejections']['samples']
+        self.assertEqual(trial['reason'], 'rounding_moves_boundary')
+        original = trial['grid_evidence']['rounded']
+        self.assertEqual((original['status'], original['changed'], original['ambiguous'], original['partial']),
+                         ('ambiguous',0,6,0))
+        self.assertEqual(original['examples']['ambiguous'], {'row':1,'column':3})
+        audit = trial['rounding_review']
+        self.assertEqual((audit['available_pairs'], audit['max_pairs'], len(audit['trials'])), (80,12,12))
+        pairs = [entry['endpoints_mm'] for entry in audit['trials']]
+        self.assertEqual(len(set(pairs)), len(pairs))
+        for pair in pairs:
+            self.assertTrue(all(abs(v-o)<=1 for point, orig in zip(pair,audit['original_endpoints_mm'],strict=True)
+                                for v,o in zip(point,orig,strict=True)))
+        matches = [r for r in audit['trials'] if r['state']=='segment_match']
+        self.assertTrue(matches)
+        for r in matches:
+            self.assertTrue(r['grid_only'])
+            self.assertEqual(r['component_match'], 'grid_only')
+            self.assertEqual(r['continuation']['state'], 'path_found')
+            self.assertEqual(r['continuation']['divide_count'], 0)
+        self.assertEqual((report['state'], report['steps'], report['final']), ('blocked',[],[]))
+        with patch.object(planner, '_MAX_ROUNDING_REVIEWS', 0):
+            baseline = run(targets, native)
+        trial.pop('rounding_review')
+        self.assertEqual(report, baseline)
+        json.dumps(audit)
+
+    def test_nearby_review_keeps_connected_matches_blocked_by_unlinked_floor(self):
+        targets = [box(0,0,9.984,24), box(9.984,0,24,24), box(0,32,8,40)]
+        native = {5:unary_union(targets)}
+        report = run(targets, native)
+        review = report['blockers'][0]['rejections']['samples'][0]['rounding_review']
+        local_matches = [r for r in review['trials'] if r.get('component_match')]
+        self.assertTrue(local_matches)
+        self.assertTrue(all(r['state']=='rejected' and r['reason']=='detached_owner_unresolved'
+                            and r['blocking_component']==2 and 'continuation' not in r for r in local_matches))
+        with patch.object(planner, '_MAX_ROUNDING_GRID', 0):
+            capped = run(targets, native)
+        review = capped['blockers'][0]['rejections']['samples'][0]['rounding_review']
+        self.assertTrue(review['limited'])
+        self.assertEqual([r['state'] for r in review['trials']], ['limited'])
+        self.assertEqual((capped['state'],capped['steps'],capped['final']), ('blocked',[],[]))
+
+    def test_nearby_room_first_match_can_have_a_separate_modeled_followon(self):
+        seam = 9.984
+        a,b = box(0,0,seam,24),box(seam,0,24,24)
+        linked, last = box(16,32,24,40),box(24,32,32,40)
+        targets = [a,b.union(linked),last]
+        fp = footprint(*targets)
+
+        def lookup(shape):
+            return {i:g for i,t in enumerate(targets) if (g:=planner._intersect(shape,t)).area>0}
+
+        fragment = planner._Fragment(fp.shape,lookup(fp.shape))
+        sample = {'component':1,'stroke':LineString([(seam,0),(seam,24)]),'rooms':[1,2]}
+        review = planner._rounding_review(fragment,sample,lookup,fp.shape,fp.frame)
+        matches = [r for r in review['trials'] if r['state']=='segment_match']
+        self.assertTrue(matches)
+        for r in matches:
+            self.assertEqual(r['focus_room'], 1)
+            self.assertCountEqual(r['outputs_rooms'], [[1],[2,3]])
+            self.assertEqual((r['continuation']['state'],r['continuation']['divide_count']), ('path_found',1))
+        with patch.object(planner, '_MAX_CONDITIONAL_FOLLOWUPS', 0):
+            review = planner._rounding_review(fragment,sample,lookup,fp.shape,fp.frame)
+        matches = [r for r in review['trials'] if r['state']=='segment_match']
+        self.assertTrue(matches and all(r['continuation']['state']=='limited' for r in matches))
+
+    def test_nearby_stroke_still_cannot_cross_a_different_native_segment(self):
+        a,b = box(0,0,9.984,24),box(9.984,0,24,24)
+        outside = box(9.88,24,9.96,28)
+        report = run([a,b,outside], {5:a.union(b), 6:outside})
+        review = report['blockers'][0]['rejections']['samples'][0]['rounding_review']
+        self.assertTrue(any(r['reason']=='stroke_crosses_outside_segment' and r['state']=='rejected'
+                            for r in review['trials'] if r.get('reason')), review)
+        self.assertEqual(report['steps'], [])
 
     def test_multi_span_and_detached_pieces_have_explicit_assumptions(self):
         core = unary_union([box(0,0,40,8), box(0,0,8,24), box(16,0,24,24), box(32,0,40,24)])

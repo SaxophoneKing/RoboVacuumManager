@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.32 / build 87b94a8001711df3219a
+// Vacuum Manager Room Editor 0.3.33 / build 736bba334d05c5444aea
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '87b94a8001711df3219a';
+const ROOM_BUILD = '736bba334d05c5444aea';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -1210,6 +1210,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       if(trial.stroke)layers.append(this._surfaceLine(trial.stroke,'#202020',6,false),this._surfaceLine(trial.stroke,'#fff',3,true));
       if(trial.rounded)layers.append(this._surfaceLine(trial.rounded,'#67e8f9',2,false));
+      if(overlay.roundingLine)layers.append(this._surfaceLine(overlay.roundingLine,'#4ade80',2,true));
       for(const line of trial.crossings||[])layers.append(this._surfaceLine(line,'#fb535c',4,false));
       const grid=trial.detached?.cell_marks;
       for(const mark of grid?.marks||[]){
@@ -1283,12 +1284,13 @@ class VacuumManagerRoomEditor extends HTMLElement {
         (cell?` (grid row ${cell.row}, column ${cell.column})`:'')).join('; ')+
       (item.polygons.length?'.':'. Map overlay exceeds preview limits.')+
       (item.rejections?.samples?.some(trial=>trial.conditional_detached)?' See Conditional room-first trial in Show on map.':'')+
+      (item.rejections?.samples?.some(trial=>trial.rounding_review)?' See Nearby endpoint review in Show on map.':'')+
       (item.rejections?.omitted?` ${item.rejections.omitted} rejected check(s) omitted from the map selector.`:'')));
     const selected=select.value||'';
     const inspections=blockers.flatMap(item=>(item.rejections?.samples||[]).map(trial=>({item,trial})));
     const followups=inspections.flatMap(({item,trial})=>(trial.conditional_detached?.outcomes||[])
       .filter(outcome=>outcome.followup).map(({placement,followup,state})=>({item,placement,state,trial:followup})));
-    const alternativeName=trial=>trial.conditional_detached?'Conditional room-first trial':
+    const alternativeName=trial=>trial.rounding_review?'Nearby endpoint review':trial.conditional_detached?'Conditional room-first trial':
       trial.alternative==='joined'?'Joined trial':trial.alternative==='focus'?'Room-first trial':'';
     const choices=[option('','Saved target outlines'),
       ...(final.length?[option('final','Projected rooms (resolved only)')]:[]),
@@ -1346,6 +1348,19 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       if(trial.crossings?.length)text+=' Red: part of the stroke crossing other floor.';
       if(trial.cell)text+=` Grid row ${trial.cell.row}, column ${trial.cell.column}.`;
+      const describeGrid=(grid,examples=false)=>{
+        if(!grid)return 'not recorded';
+        const reason=grid.reason==='grid_alignment'?'the two modeled sides could not be matched':grid.reason?checkName(grid.reason):'';
+        const counts=Object.hasOwn(grid,'compared')?`${grid.changed??'unknown'} changed cell owner(s), `+
+          `${grid.ambiguous??'unknown'} ambiguous centre(s), ${grid.partial??'unknown'} affected partial cell(s)`:'no counts';
+        const labels={changed:'changed owner',ambiguous:'ambiguous centre or ownership',partial:'affected clipped cell'};
+        const marks=examples?Object.entries(grid.examples||{}).map(([kind,{row,column}])=>
+          `; example ${labels[kind]} at row ${row}, column ${column}`).join(''):'';
+        return `${grid.status}: ${counts}${reason?`; ${reason}`:''}${marks}`;
+      };
+      if(trial.grid_evidence)for(const [stage,grid] of Object.entries(trial.grid_evidence)){
+        text+=` ${stage==='rounded'?'Rounded':'Unrounded'} stroke floor-grid comparison: ${describeGrid(grid,true)}.`;
+      }
       if(trial.ownership){
         const {status,patches}=trial.ownership;
         if(patches.length){
@@ -1423,11 +1438,51 @@ class VacuumManagerRoomEditor extends HTMLElement {
         text+=' A fresh native read-back would have to verify the cut and identify the output holding each intact piece. '+
           'Not counted as a proposed edit, Merge, or resolved room.';
       }
+      let roundingLine=null;
+      if(trial.rounding_review){
+        const review=trial.rounding_review;
+        if(review.unavailable){
+          text+=` Nearby endpoint review unavailable: ${checkName(review.unavailable)}.`;
+        }else{
+          const format=ends=>ends?.map(p=>`(${p.join(', ')})`).join(' to ')||'unavailable';
+          const passed=review.trials.filter(result=>result.state==='segment_match');
+          const complete=passed.filter(result=>result.continuation?.state==='path_found');
+          const highlighted=(complete[0]||passed[0]);
+          roundingLine=highlighted?.line||null;
+          text+=` Nearby endpoint review (read-only). Original encoded endpoints: ${format(review.original_endpoints_mm)} mm. `+
+            `Tested ${review.trials.length} of ${review.available_pairs} nearby pairs (cap ${review.max_pairs}); `+
+            `${passed.length} passed whole-segment checks; ${complete.length} reached single-target fragments in the model.`+
+            (review.limited?' Endpoint search reached a limit.':'')+
+            (roundingLine?' Green dashes: one whole-segment match, not a proposed Divide.':'');
+          if(!trial.grid_evidence?.rounded)text+=' No rounded floor-grid comparison was recorded for the original stroke.';
+          for(const result of review.trials){
+            text+=` ${format(result.endpoints_mm)} mm${result===highlighted&&roundingLine?' (green)':''}: `;
+            if(result.state==='segment_match'){
+              const next=result.continuation;
+              text+=(result.grid_only?'whole segment matches at cell centres only':'whole segment matches the exact outlines')+
+                (result.focus_room?` using the room-first check for ${room(result.focus_room)}`:'')+'; '+
+                (next.state==='path_found'?(next.divide_count?`${next.divide_count} follow-on Divide(s) modeled`:'no further Divide needed')+
+                  (next.grid_only?' (cell-centre match in the follow-on path)':''):
+                  next.state==='limited'?'follow-on search incomplete':'no follow-on path found in the bounded model')+
+                (next.reason?` (${checkName(next.reason)})`:'')+
+                (next.blocked_rooms?.length?` for ${next.blocked_rooms.map(room).join(' + ')}`:'')+'.';
+            }else{
+              text+=(result.component_match?`connected floor passed (${result.component_match==='grid_only'?'cell centres only':'exact outline'}); `:'')+
+                (result.state==='limited'?'check incomplete':'rejected')+` (${checkName(result.reason)}`+
+                (result.blocking_component?`; detached component ${result.blocking_component}`:'')+').';
+              if(result.grid_evidence?.rounded&&!result.component_match){
+                text+=` Rounded grid: ${describeGrid(result.grid_evidence.rounded)}.`;
+              }
+            }
+          }
+          text+=' These checks apply only to this segment, not the whole map. No result enters the plan.';
+        }
+      }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
         (trial.geometry_unavailable?' Some geometry could not be drawn.':'')+' Diagnostic only; nothing was sent.';
       this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${followup?`placement ${placement} follow-on check`:
-        trial.conditional_detached?'conditional room-first trial':'rejected-cut diagnostics'} for ${label}`);
-      return {rejection:trial};
+        trial.rounding_review?'nearby endpoint diagnostic':trial.conditional_detached?'conditional room-first trial':'rejected-cut diagnostics'} for ${label}`);
+      return {rejection:trial,roundingLine};
     }
     const blocker=blockers[Number(select.value.slice(1))];
     note.textContent='Orange: the selected unresolved floor. The highlight is not an ownership assignment.';

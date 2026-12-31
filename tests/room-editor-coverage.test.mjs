@@ -1029,3 +1029,41 @@ test('conditional room-first review keeps two intact islands out of planned step
   assert.equal(e.regions,working);
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
+
+
+test('nearby endpoint review separates connected matches, segment checks and continuation without writes',async()=>{
+  const {e,calls}=draftEditor();e._bindRobot();
+  const working=e.regions,report=recoveryFixture(e.testBuild),ref=report.recovery.references.published;
+  const line=[{x:4,y:0},{x:4,y:8}],rounded=[{x:4.1,y:0},{x:4.1,y:8}],nearby=[{x:4.05,y:0},{x:4.05,y:8}];
+  ref.sequence={state:'blocked',target_count:2,steps:[],final:[],blockers:[{
+    segment:'N5',px2:32,rooms:[1,2],polygons:outline,checks:[{reason:'rounding_moves_boundary',count:1}],
+    rejections:{omitted:0,samples:[{reason:'rounding_moves_boundary',component:18,rooms:[1,2],stage:'rounded',stroke:line,rounded,
+      grid_evidence:{rounded:{status:'ambiguous',compared:30,changed:0,ambiguous:6,partial:1,
+        examples:{partial:{row:2,column:3}}}},
+      rounding_review:{original_endpoints_mm:[[99,100],[99,200]],available_pairs:80,max_pairs:12,limited:true,trials:[
+        {endpoints_mm:[[100,100],[100,200]],state:'rejected',component_match:'grid_only',reason:'detached_owner_unresolved',blocking_component:19},
+        {endpoints_mm:[[98,100],[98,200]],state:'segment_match',grid_only:true,line:nearby,
+          continuation:{state:'path_found',divide_count:1,grid_only:false}},
+        {endpoints_mm:[[99,101],[99,200]],state:'limited',reason:'rounding_moves_boundary',
+          grid_evidence:{rounded:{status:'unavailable',reason:'grid_limit'}}},
+      ]},
+    }]},
+  }]};
+  e._hass.callWS=async msg=>{calls.push(msg);return report;};
+  await e.q('native-diag-read').onclick();
+  const details=e.q('recovery-sequence'),select=e.q('recovery-sequence-overlay');
+  details.open=true;details.ontoggle();
+  const choice=select.options.find(o=>o.label.includes('Nearby endpoint review'));
+  assert.match(choice.label,/N5.*component 18/);
+  select.value=choice.value;select.onchange();
+  const note=e.q('recovery-sequence-note').textContent;
+  assert.match(note,/0 changed cell owner.*6 ambiguous centre.*1 affected partial cell.*row 2, column 3/);
+  assert.match(note,/Tested 3 of 80.*1 passed whole-segment checks; 1 reached single-target fragments.*search reached a limit/);
+  assert.match(note,/connected floor passed.*detached component 19.*whole segment matches at cell centres only; 1 follow-on Divide/);
+  assert.match(note,/floor-grid check reached its limit.*No result enters the plan.*nothing was sent/);
+  const layers=e.q('recovery-layers');
+  assert.ok(layers.children.some(n=>n.attributes.stroke==='#4ade80'&&n.attributes['stroke-dasharray']==='6 4'));
+  assert.equal(e.q('recovery-sequence-steps').children.length,0);
+  assert.equal(e.regions,working);
+  assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
+});

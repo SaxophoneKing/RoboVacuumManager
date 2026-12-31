@@ -19,10 +19,10 @@ from shapely.strtree import STRtree
 from .native_boundary_plan import MAX_GRID_PER_CUT, MAX_STEPS, _lines, _preview_lines
 from .native_finite_cut import (
     _covers_core_once, _crossed_floor, _robot_endpoints_mm, _rounded_stroke, _same_floor, assess_joined_stroke, assess_stroke,
-    finite_strokes, start_stroke_trace,
+    finite_strokes, nearby_endpoint_pairs, start_stroke_trace,
 )
 from .native_sequence_diagnostics import (
-    MAX_POINTS, MAX_SAMPLES, MAX_SAMPLES_PER_BLOCKER, largest_overlap, rejection_samples,
+    MAX_POINTS, MAX_SAMPLES, MAX_SAMPLES_PER_BLOCKER, grid_evidence, largest_overlap, rejection_samples,
 )
 from .room_coverage import _join, _polygons
 from .room_layout import MAX_VERTICES, shape_of, shape_rings
@@ -45,6 +45,10 @@ _MAX_CONDITIONAL_PLACEMENTS = 4
 _MAX_CONDITIONAL_CUTS = 32
 _MAX_CONDITIONAL_GRID = 120_000
 _MAX_CONDITIONAL_FOLLOWUPS = 4
+_MAX_ROUNDING_REVIEWS = 2
+_MAX_ROUNDING_PAIRS = 12
+_MAX_ROUNDING_GRID = 120_000
+_ROUNDING_REASONS = ('rounding_moves_boundary', 'rounding_changes_cut')
 
 
 def _intersect(a, b):
@@ -171,7 +175,7 @@ def _join_along(stroke, first, second):
 
 
 def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, detached_review=None,
-                   followup_samples=None):
+                   followup_samples=None, endpoint_probe=None):
     """Verify local cuts and a bounded set of alternatives on the full native input."""
     if not budget['cuts'] or len(fragment.parts) > _MAX_ROOMS_PER_DIVIDE:
         budget['limited'] = True
@@ -215,6 +219,10 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
                 evidence.append(row)
 
     def trials():
+        if endpoint_probe is not None:
+            focus = endpoint_probe.get('focus')
+            yield endpoint_probe['component']-1, endpoint_probe['stroke'], 'local' if focus is None else 'focus', focus, None
+            return
         local_left = _MAX_TRIALS_PER_FRAGMENT
         for i, (core, owners) in enumerate(zip(components, local, strict=True)):
             if len(owners) < 2:
@@ -292,9 +300,16 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
                 outcome = pieces, groups, rounded
         else:
             outcome, trace = assess_stroke(core, owners, stroke, frame, budget, allow_grid_preview=True,
-                                           rejected_sides=detail)
+                                           rejected_sides=detail, probe_endpoints=(endpoint_probe['endpoints_mm']
+                                               if endpoint_probe is not None else None))
+        if endpoint_probe is not None:
+            endpoint_probe['grid_evidence'] = grid_evidence(trace)
+            if outcome is not None:
+                endpoint_probe['component_match'] = 'grid_only' if trace.get('verification') == 'grid' else 'exact'
 
         def fail(reason, *, component_index=i, **evidence):
+            if endpoint_probe is not None and (piece := evidence.get('detached')) is not None:
+                endpoint_probe['blocking_component'] = piece[4]
             reject(reason, component_index+1, local[component_index], stroke, trace, **evidence,
                    **({'alternative': kind, 'focus_room': focus+1 if focus is not None else None,
                        'target_component': target+1 if target is not None else None} if kind != 'local' else {}))
@@ -570,6 +585,71 @@ def _review_detached_outputs(parts, pieces, grid_only, lookup, floor, frame):
             'not_evaluated': str(total-limit), 'outputs_rooms': [sorted(k+1 for k in mapping) for mapping in parts]}
 
 
+def _rounding_review(fragment, sample, lookup, floor, frame):
+    """Probe an alternate integer encoding with independent budgets; never return plan steps."""
+    stroke, number = sample['stroke'], sample['component']
+    core = sorted(_polygons(fragment.shape), key=lambda s: (-s.area, s.bounds))[number-1]
+    original = _robot_endpoints_mm(stroke, frame)
+    pairs = nearby_endpoint_pairs(core, stroke, frame)
+    # At most one plain and two room-first checks per pair. The grid pools
+    # below are shared by the entire trial, not reset per encoding.
+    budget = {'cuts': 3*_MAX_ROUNDING_PAIRS, 'grid': _MAX_ROUNDING_GRID, 'diagnostic_grid': _MAX_ROUNDING_GRID,
+              'cell_grid': _MAX_ROUNDING_GRID, 'limited': False}
+    trials, paths = [], {}
+    for ends in pairs[:_MAX_ROUNDING_PAIRS]:
+        def check(focus=None):
+            probe = {'component': number, 'stroke': stroke, 'endpoints_mm': ends, 'focus': focus}
+            options, checks, _ = _attempt_split(fragment, lookup, floor, frame, budget, first_only=True,
+                                                 endpoint_probe=probe)
+            reason = None if options else checks[0]['reason']
+            return options, reason, probe
+
+        options, reason, probe = check()
+        row = {k: probe[k] for k in ('endpoints_mm','component_match','grid_evidence','blocking_component') if k in probe}
+        trials.append(row)
+        if not options and reason == 'detached_owner_unresolved' and not budget['limited']:
+            # A local two-room cut cannot absorb a third owner by itself.
+            # Try only the existing room-first rule: other owners may stay
+            # with the remainder if the detached floor has a verified link.
+            # Do not hypothesize new placements for unlinked floor here.
+            for owner in sample['rooms']:
+                other, _, _ = check(owner-1)
+                if other:
+                    options = other
+                    row.pop('blocking_component', None)
+                    row['focus_room'] = owner
+                    break
+                if budget['limited']:
+                    break
+        if not options:
+            row.update(state='limited' if budget['limited'] else 'rejected', reason=reason)
+        elif options[0].grid_detached:
+            row.update(state='rejected', reason='detached_grid_outline_mismatch')
+        else:
+            candidate = options[0]
+            row.update(state='segment_match', outputs_rooms=[sorted(k+1 for k in group) for group in candidate.groups],
+                       grid_only=candidate.grid_only, line=_preview_lines(candidate.line)[0])
+            # A different endpoint encoding can yield the same saved-room
+            # partition. Check that continuation once, with its own budget.
+            key = tuple(tuple(group) for group in row['outputs_rooms'])
+            if key not in paths:
+                if paths:
+                    paths[key] = {'state':'limited', 'reason':'search_limit'}
+                else:
+                    review = _review_detached_outputs([child.parts for child in candidate.children], [],
+                                                       candidate.grid_only, lookup, floor, frame)
+                    case = review['outcomes'][0]
+                    paths[key] = {k: case[k] for k in ('state','reason','blocked_rooms') if k in case}
+                    paths[key]['divide_count'] = len(case['divides'])
+                    if case['state'] == 'path_found':
+                        paths[key]['grid_only'] = any(d['grid_only'] for d in case['divides'])
+            row['continuation'] = paths[key]
+        if budget['limited']:
+            break
+    return {'original_endpoints_mm': original, 'available_pairs': len(pairs), 'max_pairs': _MAX_ROUNDING_PAIRS,
+            'limited': budget['limited'], 'trials': trials}
+
+
 def _choose_divide(candidates, lookup, floor, frame, left):
     """Prefer the smallest candidate unless another avoids a known next-step dead end."""
     def continuation(trial):
@@ -632,6 +712,7 @@ def simulate_sequence(fp, native, targets):
     steps, blockers = [], []
     overlay_left = _MAX_OVERLAY_POINTS
     inspection_budget = {'samples': MAX_SAMPLES, 'points': MAX_POINTS}
+    rounding_reviews_left = _MAX_ROUNDING_REVIEWS
     detached_review = {'remaining': _MAX_CONDITIONAL_CASES, 'cell_grid': _MAX_CONDITIONAL_GRID, 'limited': False}
 
     def block(ref, shape, areas, checks):
@@ -670,6 +751,17 @@ def simulate_sequence(fp, native, targets):
             total = sum(r['count'] for r in reasons if r['reason'] not in
                         ('search_limit', 'component_search_limit', 'no_divider_within_component'))
             if total:
+                if rounding_reviews_left and ref.startswith('N'):
+                    eligible = [sample for sample in samples[:inspection_budget['samples']]
+                                if sample['reason'] in _ROUNDING_REASONS and len(sample['rooms']) == 2
+                                and 'stroke' in sample and not sample.get('alternative')]
+                    if eligible:
+                        sample = min(eligible, key=lambda row: _ROUNDING_REASONS.index(row['reason']))
+                        rounding_reviews_left -= 1
+                        try:
+                            sample['rounding_review'] = _rounding_review(fragment, sample, lookup, fp.shape, fp.frame)
+                        except ShapelyError:
+                            sample['rounding_review'] = {'unavailable': 'geometry_check_failed'}
                 blockers[-1]['rejections'] = rejection_samples(samples, total, inspection_budget)
         work = []
         if not pending_divides:
