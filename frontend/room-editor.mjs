@@ -1158,6 +1158,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       (item.rejections?.omitted?` ${item.rejections.omitted} rejected check(s) omitted from the map selector.`:'')));
     const selected=select.value||'';
     const inspections=blockers.flatMap(item=>(item.rejections?.samples||[]).map(trial=>({item,trial})));
+    const followups=inspections.flatMap(({item,trial})=>(trial.conditional_detached?.outcomes||[])
+      .filter(outcome=>outcome.followup).map(({placement,followup,state})=>({item,placement,state,trial:followup})));
     const alternativeName=trial=>trial.conditional_detached?'Conditional room-first trial':
       trial.alternative==='joined'?'Joined trial':trial.alternative==='focus'?'Room-first trial':'';
     const choices=[option('','Saved target outlines'),
@@ -1165,7 +1167,10 @@ class VacuumManagerRoomEditor extends HTMLElement {
       ...steps.flatMap((step,i)=>step.lines.length?[option(`s${i}`,`Step ${i+1}: ${kind(step)} ${step.inputs.join(' + ')}`)]:[]),
       ...blockers.flatMap((item,i)=>item.polygons.length?[option(`b${i}`,`Unresolved: ${blockerName(item)}`)]:[]),
       ...inspections.map(({item,trial},i)=>option(`r${i}`,
-        `${blockerName(item)} — ${alternativeName(trial)||(trial.stroke?'Rejected cut':'No cut')} · component ${trial.component} · ${checkName(trial.reason)} [${i+1}]`))];
+        `${blockerName(item)} — ${alternativeName(trial)||(trial.stroke?'Rejected cut':'No cut')} · component ${trial.component} · ${checkName(trial.reason)} [${i+1}]`)),
+      ...followups.map(({item,placement,trial},i)=>option(`f${i}`,
+        `${blockerName(item)} \u2014 Placement ${placement} follow-on ${trial.stroke?'cut':'check'} \u00b7 `+
+        `component ${trial.component} \u00b7 ${checkName(trial.reason)}`))];
     select.replaceChildren(...choices);
     select.value=choices.some(choice=>choice.value===selected)?selected:'';
     this.q('recovery-sequence-options').hidden=choices.length===1;
@@ -1183,11 +1188,22 @@ class VacuumManagerRoomEditor extends HTMLElement {
       this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${kind(step).toLowerCase()} step ${Number(select.value.slice(1))+1}`);
       return {step};
     }
-    if(select.value.startsWith('r')){
-      const {item,trial}=inspections[Number(select.value.slice(1))];
+    if(select.value.startsWith('r')||select.value.startsWith('f')){
+      const followup=select.value.startsWith('f');
+      const {item,trial,placement,state}=(followup?followups:inspections)[Number(select.value.slice(1))];
       const label=`${blockerName(item)}, component ${trial.component}`;
       let text=`${label}: ${checkName(trial.reason)}. Target rooms here: ${trial.rooms.map(room).join(' + ')}. `;
-      if(trial.alternative==='joined')text+=`Joined trial with component ${trial.target_component}. `;
+      if(followup){
+        text=`Placement ${placement} \u2014 representative failed follow-on check on modeled output ${trial.initial_output}`+
+          (trial.prior_divides?` after ${trial.prior_divides} further divide(s) along that output`:'')+`. ${text}`;
+        if(state==='limited')text+='This placement reached a search limit. ';
+        if(trial.component_key)text+=`Connected floor key: ${trial.component_key}. `;
+        if(trial.component_polygons?.length)text+='Orange outlines the connected floor examined. ';
+        const endpoints=points=>points.map(({x,y})=>`(${x.toFixed(3)}, ${y.toFixed(3)})`).join(' to ');
+        if(trial.stroke)text+=`Original stroke: ${endpoints(trial.stroke)} px. `;
+        if(trial.rounded)text+=`Rounded stroke: ${endpoints(trial.rounded)} px. `;
+      }
+      if(trial.alternative==='joined')text+=followup?'Joined stroke across disconnected floor. ':`Joined trial with component ${trial.target_component}. `;
       if(trial.alternative==='focus')text+=`Room-first trial to isolate ${room(trial.focus_room)}. `;
       if(trial.conditional_detached){
         text+='Cut here: '+(trial.rounded?'cyan shows the rounded finite stroke; white dashes show the original.':
@@ -1195,6 +1211,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }else if(trial.stroke){
         text+='White dashes: attempted stroke.'+(trial.rounded?' Cyan: stroke after endpoint rounding; it may overlap the white line.':'')+
           (trial.stage==='rounded'?' Check reached the rounded-stroke stage.':' Rejected before endpoint rounding.');
+      }else if(followup){
+        text+='No stroke was recorded for this check.';
       }else if(!trial.alternative){
         text+='No stroke was generated for this component; '+(trial.component_polygons?.length?'orange outlines the floor examined.':'the floor outline is not shown.');
       }
@@ -1203,6 +1221,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(trial.ownership){
         const {status,patches}=trial.ownership;
         if(patches.length){
+          if(followup&&status==='split_rooms')text+=` Saved rooms split by this stroke: ${[...new Set(patches.map(p=>p.room))].map(room).join(' + ')}.`;
           text+=status==='wrong_side'?' Magenta: wrong-side floor under the least-mismatch alignment to the saved target.':
             ' Magenta and lavender: floor from the same target room on opposite sides; no output owner was inferred.';
           text+=' '+patches.map(p=>`${room(p.room)}: ${p.px2} px² (modeled side ${p.side})`).join('; ')+'.';
@@ -1260,6 +1279,16 @@ class VacuumManagerRoomEditor extends HTMLElement {
               text+=(b.state==='limited'?'Search limit reached':'No follow-on path found in the model')+
                 (b.blocked_rooms?.length?` for ${b.blocked_rooms.map(room).join(' + ')}`:'')+
                 (b.reason?` (${checkName(b.reason)})`:'')+'.';
+              if(b.followup){
+                const cut=b.followup;
+                const split=cut.ownership?.status==='split_rooms'?[...new Set(cut.ownership.patches.map(p=>p.room))]:[];
+                text+=` Follow-on check: output ${cut.initial_output}, component ${cut.component}`+
+                  (cut.component_key?` (floor key ${cut.component_key})`:'')+
+                  (split.length?`; split saved ${split.map(room).join(' + ')}`:'')+
+                  '. Select its placement entry in Show on map.';
+              }else{
+                text+=' No representative cut or component was recorded.';
+              }
             }
           }
         }
@@ -1268,7 +1297,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       }
       note.textContent=text+(trial.geometry_omitted?' Some geometry exceeds overlay limits.':'')+
         (trial.geometry_unavailable?' Some geometry could not be drawn.':'')+' Diagnostic only; nothing was sent.';
-      this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${trial.conditional_detached?'conditional room-first trial':'rejected-cut diagnostics'} for ${label}`);
+      this.q('recovery-map').setAttribute('aria-label',`Target outlines and ${followup?`placement ${placement} follow-on check`:
+        trial.conditional_detached?'conditional room-first trial':'rejected-cut diagnostics'} for ${label}`);
       return {rejection:trial};
     }
     const blocker=blockers[Number(select.value.slice(1))];

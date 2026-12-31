@@ -170,7 +170,8 @@ def _join_along(stroke, first, second):
     return LineString(sorted([point(min(values)), point(max(values))]))
 
 
-def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, detached_review=None):
+def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, detached_review=None,
+                   followup_samples=None):
     """Verify local cuts and a bounded set of alternatives on the full native input."""
     if not budget['cuts'] or len(fragment.parts) > _MAX_ROOMS_PER_DIVIDE:
         budget['limited'] = True
@@ -195,7 +196,17 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
         evidence = alternatives if detail.get('alternative') else samples
         cap = min(2, MAX_SAMPLES_PER_BLOCKER//2) if evidence is alternatives else MAX_SAMPLES_PER_BLOCKER
         is_review = detail.pop('review_candidate', False)
-        if not first_only and (is_review or len(evidence) < cap):
+        if followup_samples is not None:
+            # Keep one representative per reason even if normal sample slots
+            # filled up on earlier failures. Prefer a sample with split sides.
+            previous = followup_samples.get(reason)
+            if previous is None or (detail.get('side_detail') and not previous.get('side_detail')):
+                followup_samples[reason] = {
+                    'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
+                    'component_shape': components[component-1],
+                    **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail,
+                }
+        if followup_samples is None and not first_only and (is_review or len(evidence) < cap):
             row = {'reason': reason, 'component': component, 'rooms': sorted(k+1 for k in component_owners),
                    **({'stroke': stroke, 'trace': trace} if stroke is not None else {}), **detail}
             if is_review:
@@ -267,13 +278,14 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
         core, owners = components[i], local[i]
         has_sample_space = (len(samples) < MAX_SAMPLES_PER_BLOCKER if kind == 'local'
                             else len(alternatives) < min(2, MAX_SAMPLES_PER_BLOCKER//2))
-        detail = {} if not first_only and has_sample_space else None
+        detail = {} if followup_samples is not None or (not first_only and has_sample_space) else None
         checked = [i]
         checked_owners = owners
         if kind == 'joined':
             trace = start_stroke_trace(stroke)
             outcome = assess_joined_stroke(components, local, tuple(owners), stroke, frame, budget, trace,
-                                           outside=outside, allow_grid_preview=True)
+                                           outside=outside, allow_grid_preview=True,
+                                           rejected_sides=detail if followup_samples is not None else None)
             if outcome is not None:
                 pieces, groups, rounded, checked = outcome
                 checked_owners = {k: _union(local[j][k] for j in checked) for k in owners}
@@ -282,8 +294,8 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
             outcome, trace = assess_stroke(core, owners, stroke, frame, budget, allow_grid_preview=True,
                                            rejected_sides=detail)
 
-        def fail(reason, **evidence):
-            reject(reason, i+1, owners, stroke, trace, **evidence,
+        def fail(reason, *, component_index=i, **evidence):
+            reject(reason, component_index+1, local[component_index], stroke, trace, **evidence,
                    **({'alternative': kind, 'focus_room': focus+1 if focus is not None else None,
                        'target_component': target+1 if target is not None else None} if kind != 'local' else {}))
         if outcome is None:
@@ -294,7 +306,10 @@ def _attempt_split(fragment, lookup, floor, frame, budget, *, first_only=False, 
             if trace['reason'] == 'joined_crosses_outside_segment':
                 rounded = _rounded_stroke(stroke, frame)
                 extra['crossing'] = (outside, stroke if _crossed_floor(outside, stroke).length > GRID else rounded)
-            fail(trace['reason'], side_detail=detail, owners=owners, **extra)
+            # A joined stroke can fail on a different component from the
+            # one that supplied its axis. Bind evidence to the actual check.
+            failed_at = detail.pop('component_index', i) if detail is not None else i
+            fail(trace['reason'], component_index=failed_at, side_detail=detail, owners=local[failed_at], **extra)
             continue
         pieces, groups, rounded = outcome
         groups = [list(group) for group in groups]
@@ -497,30 +512,54 @@ def _review_detached_outputs(parts, pieces, grid_only, lookup, floor, frame):
             mapping = children[side]
             # There may already be floor for that saved room on either side.
             mapping[owner] = _union([mapping[owner], island]) if owner in mapping else island
-        mixed = [_Fragment(_union(p.values()), p) for p in children if len(p) > 1]
-        failure = {}
+        mixed = [(i, _Fragment(_union(p.values()), p), 0) for i, p in enumerate(children, 1) if len(p) > 1]
+        failure, best_evidence = {}, None
+
+        def record(reason, fragment, initial_output, prior_divides, rejected=None):
+            nonlocal failure, best_evidence
+            summary = {'blocked_rooms': sorted(k+1 for k in fragment.parts), 'reason': reason}
+            if not failure:
+                failure = summary
+            if not rejected:
+                return
+
+            def rank(row):
+                return (row['reason'] == 'crosses_area' and bool((row.get('side_detail') or {}).get('sides')),
+                        'stroke' in row, row['reason'] == reason)
+
+            # Prefer a real attempted stroke to a component with no
+            # candidate. Report one explored dead end, not all possible cuts.
+            sample = max(rejected.values(), key=rank)
+            priority = rank(sample)
+            if best_evidence is None or priority > best_evidence:
+                best_evidence = priority
+                failure = dict(summary, followup=dict(sample, initial_output=initial_output,
+                                                      prior_divides=prior_divides))
 
         def search(work, depth):
             if not work:
                 return []
-            fragment, *pending = work
+            (initial_output, fragment, prior_divides), *pending = work
             if depth == 0:
                 budget['limited'] = True
+                record('search_limit', fragment, initial_output, prior_divides)
                 return None
             # Do not recurse into hypothetical placements inside a hypothetical
             # branch, or repurpose a detached island via cell-only reassignment.
-            options, reasons, _ = _attempt_split(fragment, lookup, floor, frame, budget)
-            for trial in options:
-                if trial.grid_detached:
-                    continue
-                path = search([child for child in trial.children if len(child.parts) > 1] + pending, depth-1)
+            rejected = {}
+            options, reasons, _ = _attempt_split(fragment, lookup, floor, frame, budget,
+                                                 followup_samples=rejected)
+            usable = [trial for trial in options if not trial.grid_detached]
+            if not usable:
+                reason = 'detached_grid_outline_mismatch' if options else reasons[0]['reason']
+                record(reason, fragment, initial_output, prior_divides, None if options else rejected)
+                return None
+            for trial in usable:
+                path = search([(initial_output, child, prior_divides+1) for child in trial.children
+                               if len(child.parts) > 1] + pending, depth-1)
                 if path is not None:
                     return [{'outputs_rooms': [[k+1 for k in group] for group in trial.groups],
                              'endpoints_mm': _robot_endpoints_mm(trial.line, frame), 'grid_only': trial.grid_only}, *path]
-            if not failure:
-                failure.update(blocked_rooms=sorted(k+1 for k in fragment.parts),
-                               reason=(('detached_grid_outline_mismatch' if options else reasons[0]['reason'])
-                                       if reasons else 'no_divider_within_component'))
             return None
 
         path = search(mixed, _MAX_CONDITIONAL_FOLLOWUPS)

@@ -344,7 +344,8 @@ def assess_stroke(core, owners, stroke, frame, budget, *, trace=None, require_si
     return (desired, groups, rounded), trace
 
 
-def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, trace, *, outside, allow_grid_preview=False):
+def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, trace, *, outside,
+                         allow_grid_preview=False, rejected_sides=None):
     """Use one literal stroke for aligned spans on separate connected pieces.
 
     Only the two intended Spaces may occupy crossed components. Each checked
@@ -384,8 +385,10 @@ def assess_joined_stroke(components, owners, owner_keys, stroke, frame, budget, 
         grid_checks = []
         for n, i in enumerate(checked, 1):
             outcome, subtrace = assess_stroke(components[i], owners[i], stroke, frame, budget, require_sides=True,
-                                             allow_grid_preview=allow_grid_preview)
+                                             allow_grid_preview=allow_grid_preview, rejected_sides=rejected_sides)
             if outcome is None:
+                if rejected_sides is not None:
+                    rejected_sides['component_index'] = i
                 trace.update({k: subtrace[k] for k in ('stage','endpoints','piece_count','reason','cell')})
                 for key in ('error_step','published_piece_count','published_groups','published_side_piece_counts',
                             'published_grid_comparison','grid_comparison','ownership_difference'):
