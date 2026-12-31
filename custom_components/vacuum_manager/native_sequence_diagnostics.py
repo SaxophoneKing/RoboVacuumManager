@@ -1,4 +1,6 @@
 """Render bounded rejection evidence after the read-only sequence search."""
+from hashlib import sha256
+
 from shapely import get_num_coordinates, intersection
 from shapely.errors import ShapelyError
 
@@ -20,14 +22,14 @@ def largest_overlap(owners):
     return None
 
 
-def _ownership(sides, owners, groups):
+def _ownership(sides, owners, groups, *, split_only=False):
     """Separate wrong-side floor from a partition with no known side assignment."""
     parts = {k: [_join(list(_polygons(intersection(shape, side, grid_size=GRID))))
                  for side in sides] for k, shape in owners.items()}
     # The sides are interchangeable. Compare both orientations against the
     # known partition (or the only possible two-room partition). Don't invent
     # a best-owner assignment when a multi-room stroke doesn't partition it.
-    if groups is None and len(owners) == 2:
+    if not split_only and groups is None and len(owners) == 2:
         groups = [[k] for k in owners]
     if groups:
         assignments = {k: n for n, group in enumerate(groups) for k in group}
@@ -58,10 +60,11 @@ def rejection_samples(samples, total, budget):
         row['geometry_omitted'] = True
         return []
 
-    rows = []
-    for sample in samples[:budget['samples']]:
+    def serialize(sample, *, followup=False):
         row = {'reason': sample['reason'], 'component': sample['component'], 'rooms': sample['rooms']}
-        rows.append(row)
+        conditional = sample.get('conditional_detached')
+        if conditional is not None:
+            row['conditional_detached'] = review = dict(conditional, pieces=[], outcomes=[])
         for key in ('alternative', 'focus_room', 'target_component'):
             if sample.get(key) is not None:
                 row[key] = sample[key]
@@ -73,8 +76,7 @@ def rejection_samples(samples, total, budget):
             if trace.get('cell'):
                 row['cell'] = trace['cell']
         try:
-            if 'conditional_detached' in sample:
-                row['conditional_detached'] = review = dict(sample['conditional_detached'], pieces=[])
+            if conditional is not None:
                 for number, shape, owner, cells in sample['detached_inventory']:
                     piece = {'number': number, 'room': owner+1, 'cells': cells, 'px2': round(shape.area, 3),
                              'polygons': []}
@@ -82,7 +84,12 @@ def rejection_samples(samples, total, budget):
                 for piece, (_, shape, _, _) in zip(review['pieces'], sample['detached_inventory'], strict=True):
                     piece['polygons'] = overlay(shape, 'polygon', row)
             if 'component_shape' in sample:
-                row['component_polygons'] = overlay(sample['component_shape'], 'polygon', row)
+                shape = sample['component_shape']
+                row['component_polygons'] = overlay(shape, 'polygon', row)
+                if followup:
+                    # Compare the actual modeled floor, not component numbers
+                    # that may change as islands move between the outputs.
+                    row['component_key'] = sha256(shape.normalize().wkb).hexdigest()[:12]
             if 'detached' in sample:
                 status, shape, owners, groups, number, centres = sample['detached']
                 if status is None:
@@ -108,12 +115,24 @@ def rejection_samples(samples, total, budget):
             if 'crossing' in sample:
                 shape, line = sample['crossing']
                 row['crossings'] = overlay(_crossed_floor(shape, line), 'lines', row)
-            if (detail := sample.get('side_detail')):
-                status, patches = _ownership(detail['sides'], sample['owners'], detail['groups'])
+            if (detail := sample.get('side_detail')) and (sides := detail.get('sides')) is not None:
+                status, patches = _ownership(sides, sample['owners'], detail['groups'],
+                                             split_only=followup and sample['reason'] == 'crosses_area')
                 row['ownership'] = {'status': status, 'patches': [
                     {'room': k+1, 'side': i+1, 'px2': round(geom.area, 3),
                      'polygons': overlay(geom, 'polygon', row)} for k, i, geom in patches]}
         except ShapelyError:
             row['geometry_unavailable'] = True
+        if conditional is not None:
+            for outcome in conditional['outcomes']:
+                case = {k: v for k, v in outcome.items() if k != 'followup'}
+                if (evidence := outcome.get('followup')) is not None:
+                    case['followup'] = dict(serialize(evidence, followup=True),
+                                            initial_output=evidence['initial_output'],
+                                            prior_divides=evidence['prior_divides'])
+                review['outcomes'].append(case)
+        return row
+
+    rows = [serialize(sample) for sample in samples[:budget['samples']]]
     budget['samples'] -= len(rows)
     return {'samples': rows, 'omitted': total-len(rows)}

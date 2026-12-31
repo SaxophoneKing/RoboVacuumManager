@@ -147,6 +147,7 @@ class NativeSequencePlanTests(unittest.TestCase):
             capped = run(targets, native)
         branches = capped['blockers'][0]['rejections']['samples'][0]['conditional_detached']['outcomes']
         self.assertEqual([b['state'] for b in branches], ['limited', 'limited'])
+        self.assertTrue(all('followup' not in b for b in branches))
         self.assertEqual((capped['steps'], capped['final']), ([], []))
 
     def test_room_first_reviews_all_four_placements_for_two_same_room_islands(self):
@@ -187,6 +188,49 @@ class NativeSequencePlanTests(unittest.TestCase):
         sample = report['blockers'][0]['rejections']['samples'][0]
         self.assertTrue(sample['geometry_omitted'])
         self.assertEqual([p['polygons'] for p in sample['conditional_detached']['pieces']], [[], [], [], []])
+
+    def test_followup_evidence_matches_floor_across_placement_specific_component_numbers(self):
+        core = unary_union([box(0,0,32,8), box(0,8,8,24), box(24,8,32,24)])
+        base = core.intersection(box(0,0,32,16))
+        entry = box(24,0,32,8)
+        other, big, small = box(12,12,20,20), box(0,48,148,56), box(4,60,8,64)
+        targets = [base.difference(entry), core.difference(base), entry, other, big, small]
+        fp = footprint(*targets)
+
+        def lookup(shape):
+            return {k: g for k, target in enumerate(targets) if (g := planner._intersect(target, shape)).area > 0}
+
+        inventory = [(4,big,4,74), (5,small,5,1)]
+        cases = planner._review_detached_outputs([lookup(core),lookup(other)], inventory, False, lookup, fp.shape, fp.frame)
+        self.assertEqual([case['state'] for case in cases['outcomes']], ['no_path_found']*4)
+        self.assertTrue(all(case['divides']==[] for case in cases['outcomes']))
+        raw = dict(reason='detached_owner_unresolved', component=3, rooms=[1,2],
+                   conditional_detached=cases, detached_inventory=inventory)
+
+        def evidence(points):
+            sample, = planner.rejection_samples([raw], 1, {'samples':1, 'points':points})['samples']
+            json.dumps(sample)
+            return [case['followup'] for case in sample['conditional_detached']['outcomes']]
+
+        checks = evidence(9600)
+        self.assertEqual([check['component'] for check in checks], [2,2,1,1])
+        self.assertEqual(len({check['component_key'] for check in checks}), 1)
+        for check in checks:
+            self.assertEqual((check['initial_output'], check['prior_divides'], check['reason'], check['stage']),
+                             (1, 0, 'crosses_area', 'published'))
+            self.assertEqual(check['stroke'], [{'x':0,'y':16}, {'x':8,'y':16}])
+            floor_on_map = layout.shape_of({'polygons':check['component_polygons']}, (160,160))[0]
+            self.assertTrue(floor_on_map.equals(core))
+            self.assertEqual(check['ownership']['status'], 'split_rooms')
+            patches = check['ownership']['patches']
+            self.assertEqual([(p['room'],p['side'],p['px2']) for p in patches], [(2,1,64),(2,2,64)])
+            self.assertTrue(all(p['polygons'] for p in patches))
+        for limited, full in zip(evidence(0), checks, strict=True):
+            self.assertTrue(limited['geometry_omitted'])
+            self.assertEqual(limited['component_polygons'], [])
+            self.assertEqual(limited['stroke'], full['stroke'])
+            self.assertEqual(limited['component_key'], full['component_key'])
+            self.assertEqual([p['polygons'] for p in limited['ownership']['patches']], [[], []])
 
     def test_unverified_mixed_piece_blocks_all_placements_but_keeps_inventory(self):
         hall, living, entry = box(0,0,8,8), box(8,0,24,8), box(24,0,40,8)

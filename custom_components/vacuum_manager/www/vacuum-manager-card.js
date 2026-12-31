@@ -1,4 +1,4 @@
-// Vacuum Manager 0.3.31 / build f5713c3df90c0a424454
+// Vacuum Manager 0.3.32 / build 87b94a8001711df3219a
 (() => {
 // Pure affine transform and zone encoding. Coordinates are in source image pixels
 // and Roborock's native coordinate units, respectively.
@@ -207,7 +207,7 @@ function chooseCalibration(reported, local) {
 }
 
 
-const BUILD = Object.freeze({version:'0.3.31',id:'f5713c3df90c0a424454'});
+const BUILD = Object.freeze({version:'0.3.32',id:'87b94a8001711df3219a'});
 const SPACE_MODES = [['vacuum','Vacuum'],['mop','Mop'],['clean','Vacuum + Mop']];
 const ALLOWED = new Set(['idle','docked']);
 const LABELS = {play:'Clean selected zones',pause:'Pause',resume:'Resume zone clean',stop:'Stop',return_to_base:'Return to dock',locate:'Locate',add:'Add Zone',undo:'Undo zone',clear:'Clear zones',pan:'Pan map',draw:'Draw zones'};

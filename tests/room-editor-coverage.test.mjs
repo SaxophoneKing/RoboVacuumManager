@@ -973,6 +973,9 @@ test('conditional room-first review keeps two intact islands out of planned step
   const {e,calls}=draftEditor();e._bindRobot();
   const working=e.regions, report=recoveryFixture(e.testBuild), ref=report.recovery.references.published;
   ref.rooms.push({...ref.rooms[0],name:'Living room'});
+  const followup={reason:'crosses_area',component:1,rooms:[2,3],initial_output:2,prior_divides:1,
+    component_key:'0123456789ab',component_polygons:clipped,stage:'published',stroke:[{x:9,y:0},{x:9,y:8}],
+    ownership:{status:'split_rooms',patches:[{room:3,side:1,px2:8,polygons:clipped},{room:3,side:2,px2:4,polygons:clipped}]}};
   ref.sequence={state:'blocked',target_count:3,steps:[],final:[],blockers:[{
     segment:'N5',px2:32,rooms:[1,2,3],polygons:outline,checks:[{reason:'detached_owner_unresolved',count:1}],
     rejections:{omitted:0,samples:[{reason:'detached_owner_unresolved',alternative:'focus',focus_room:1,
@@ -981,8 +984,9 @@ test('conditional room-first review keeps two intact islands out of planned step
         pieces:[{number:4,room:3,cells:74,px2:1184,polygons:clipped},
           {number:5,room:3,cells:68,px2:1088,polygons:outline}],outcomes:[
           {placement:'1',components_by_output:[[4,5],[]],state:'no_path_found',divides:[],blocked_rooms:[1,3],reason:'no_divider_within_component'},
-          {placement:'2',components_by_output:[[4],[5]],state:'limited',divides:[]},
-          {placement:'3',components_by_output:[[5],[4]],state:'no_path_found',divides:[]},
+          {placement:'2',components_by_output:[[4],[5]],state:'limited',divides:[],
+            followup:{reason:'no_straight_transition',component:2,rooms:[1,3],initial_output:1,prior_divides:0,component_polygons:outline}},
+          {placement:'3',components_by_output:[[5],[4]],state:'no_path_found',divides:[],followup},
           {placement:'4',components_by_output:[[],[4,5]],state:'path_found',divides:[{outputs_rooms:[[2],[3]],grid_only:false}]},
         ]},
     }]},
@@ -1007,6 +1011,21 @@ test('conditional room-first review keeps two intact islands out of planned step
   Object.assign(review,{total_placements:'8',not_evaluated:'4'});
   select.onchange();
   assert.match(e.q('recovery-sequence-note').textContent,/8 total; 4 not evaluated.*All placements other than those listed below were not evaluated/);
+  const evidenceChoices=select.options.filter(o=>o.value.startsWith('f'));
+  assert.equal(evidenceChoices.length,2);
+  assert.match(evidenceChoices[0].label,/N5.*Placement 2 follow-on check.*component 2/);
+  select.value=evidenceChoices[0].value;select.onchange();
+  assert.match(e.q('recovery-sequence-note').textContent,/output 1.*reached a search limit.*No stroke was recorded/);
+  assert.equal(layers.children.some(n=>n.tag==='polyline'),false);
+  assert.match(evidenceChoices[1].label,/N5.*Placement 3 follow-on cut.*component 1/);
+  select.value=evidenceChoices[1].value;select.onchange();
+  assert.match(e.q('recovery-sequence-note').textContent,
+    /output 2 after 1 further divide.*Connected floor key: 0123456789ab.*Original stroke: \(9\.000, 0\.000\).*Saved rooms split by this stroke: 3\. Living room.*nothing was sent/);
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#ff8a33'));
+  assert.ok(layers.children.some(n=>n.attributes.stroke==='#fff'&&n.attributes['stroke-dasharray']==='6 4'));
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#e879f9'));
+  assert.ok(layers.children.some(n=>n.attributes.fill==='#a78bfa'));
+  assert.equal(layers.children.some(n=>n.attributes.fill==='#fbbf24'),false);
   assert.equal(e.regions,working);
   assert.deepEqual(calls.map(call=>call.type),['vacuum_manager/room_layout/native_map_diagnostics']);
 });
