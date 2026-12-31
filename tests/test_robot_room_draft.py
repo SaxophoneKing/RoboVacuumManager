@@ -16,6 +16,7 @@ from test_room_publish_api import Store, api
 from test_roborock_coverage_adapter import adapter, content
 
 robot = import_module('vm_adapter_test.robot_room_draft')
+planner = import_module('vm_adapter_test.native_sequence_plan')
 
 
 def raw(key, shape):
@@ -101,11 +102,11 @@ class RobotDraftTests(unittest.TestCase):
         self.assertTrue(shapes[left].equals(left_hall.union(box(48, 45, 84, 60))))
         self.assertTrue(shapes['bed'].equals(box(84, 24, 120, 45)))
 
-    def test_optional_carpet_and_original_robot_divider_are_separate_valid_choices(self):
+    def test_manual_divide_ignores_carpet_but_keeps_the_verified_robot_divider(self):
         f = fp(box(0, 0, 70, 64), LineString([(25, 0), (25, 28), (26, 28), (26, 64)]))
         native = {1: box(0, 0, 30, 64), 2: box(30, 0, 70, 64)}
         out = robot.preview(f, [raw('a', f.shape)], 'divide', 'a', points=[[28, 0], [28, 64]], new_id='b', native=native)
-        self.assertEqual([o['id'] for o in out['choices']], ['drawn', 'surface', 'robot'])
+        self.assertEqual([o['id'] for o in out['choices']], ['drawn', 'robot'])
         for o in out['choices']:
             parts = robot.verified(f, o['changes'])
             self.assertEqual(len(parts), 2)
@@ -113,6 +114,52 @@ class RobotDraftTests(unittest.TestCase):
         self.assertTrue(any(s.equals(native[1]) for s in exact.values()))
         drawn = robot.verified(f, selected(out))
         self.assertTrue(any(s.equals(box(0, 0, 28, 64)) for s in drawn.values()))
+
+    def test_complete_piece_is_transferred_from_all_local_owners_and_can_unblock_a_divide(self):
+        dining, kitchen = box(0, 0, 20, 12), box(20, 0, 40, 12)
+        left, right = box(24, 24, 32, 28), box(32, 24, 40, 28)
+        piece = left.union(right)
+        neighbor = box(48, 0, 60, 12)
+        floor = S(size=(64, 40), frame=(30, 40, 16, 10, 4), unresolved=0,
+                  shape=union_all([dining, kitchen, piece, neighbor]))
+        native = {6: union_all([dining, kitchen, piece]), 7: neighbor}
+        raw_draft = [raw('dining', dining.union(left)), raw('kitchen', kitchen.union(right)), raw('other', neighbor)]
+        old = deepcopy(raw_draft)
+        before = planner.simulate_sequence(floor, native, list(robot.verified(floor, raw_draft).values()))
+        self.assertFalse(before['steps'])
+        self.assertIn('detached_owner_unresolved', [c['reason'] for c in before['blockers'][0]['checks']])
+        with patch.object(robot, '_native', return_value=native):
+            preview = robot.preview_detached_transfer({'footprint': floor}, raw_draft, 'kitchen', [27, 26])
+        self.assertEqual(raw_draft, old)
+        self.assertEqual(preview['segment'], 6)
+        self.assertTrue(robot.shape_of({'polygons': preview['piece']}, floor.size)[0].equals(piece))
+        changes = selected(preview, 'detached')
+        self.assertEqual([r['id'] for r in changes], ['dining', 'kitchen'])
+        updated = robot.verified(floor, changes + [raw_draft[2]])
+        self.assertTrue(updated['kitchen'].equals(kitchen.union(piece)))
+        self.assertTrue(updated['dining'].equals(dining))
+        self.assertTrue(updated['other'].equals(neighbor))
+        after = planner.simulate_sequence(floor, native, list(updated.values()))
+        self.assertEqual(after['state'], 'planned')
+        step, = after['steps']
+        self.assertEqual((step['kind'], step['inputs'], step['detached_pieces']), ('divide', ['N6'], 1))
+        self.assertEqual(len(after['final']), 3)
+
+    def test_transfer_rejects_bad_clicks_main_components_empty_zones_and_no_op(self):
+        core, patch_floor = box(0, 0, 40, 12), box(8, 20, 16, 24)
+        f = fp(core.union(patch_floor))
+        snap = {'footprint': f}
+        layout = [raw('main', core), raw('isolated', patch_floor)]
+        with patch.object(robot, '_native', return_value={6: f.shape}):
+            for click, error in (([8, 22], 'away from its edge'), ([24, 30], 'verified native'),
+                                 ([8, 4], 'main component'), ([float('nan'), 5], 'inside the detached'),
+                                 ([True, 22], 'inside the detached'), ([9, 22], 'empty a draft zone')):
+                with self.subTest(click=click), self.assertRaisesRegex(ValueError, error):
+                    robot.preview_detached_transfer(snap, layout, 'main', click)
+            with self.assertRaisesRegex(ValueError, 'already owns'):
+                robot.preview_detached_transfer(snap, layout, 'isolated', [9, 22])
+            with self.assertRaisesRegex(ValueError, 'destination zone'):
+                robot.preview_detached_transfer(snap, layout, 'unknown', [9, 22])
 
     def test_bad_input_outside_floor_overlap_void_area_and_nan_are_rejected(self):
         f = fp(box(0, 0, 80, 80).difference(box(10, 10, 11, 11)))
@@ -173,6 +220,27 @@ class RobotDraftApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.published.old['revision'], 44)
         self.assertFalse(self.errors)
         self.assertEqual(self.source.call_count, 5)
+
+    async def test_detached_override_is_preview_only_until_save_and_survives_reload(self):
+        c = content(6, 3, bytes([0, 0, 0, 0, 0, 55] + [0] * 6 + [55, 55, 55, 55, 55, 23]))
+        c.map_data.rooms = {6: S(name='Dining'), 2: S(name='Kitchen')}
+        self.floor = adapter.read_footprint(c)
+        self.snap.update(footprint=self.floor, content=c)
+        await self.command('start')
+        original = self.results[-1]['regions']
+        args = {'regions': original, 'first': 'robot-2', 'point': [22, 10]}
+        await self.command('assign_detached', revision=1, **args)
+        self.assertIn('newer', self.errors[-1])
+        await self.command('assign_detached', **args)
+        proposal = self.results[-1]
+        self.assertEqual(proposal['segment'], 6)
+        self.assertFalse(self.private.writes)
+        await self.command('save', regions=selected(proposal, 'detached'))
+        await self.command('get')
+        saved = robot.verified(self.floor, self.results[-1]['regions'])
+        self.assertTrue(saved['robot-2'].covers(box(20, 8, 24, 12)))
+        self.assertFalse(saved['robot-6'].intersects(box(21, 9, 23, 11)))
+        self.assertFalse(self.published.writes)
 
     async def test_stale_restore_invalid_save_and_concurrent_save_do_not_overwrite_draft(self):
         await self.command('start')
