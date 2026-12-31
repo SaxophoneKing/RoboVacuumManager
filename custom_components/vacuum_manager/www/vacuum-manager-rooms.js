@@ -1,4 +1,4 @@
-// Vacuum Manager Room Editor 0.3.34 / build 04ef6b4110882c094c17
+// Vacuum Manager Room Editor 0.3.35 / build 2799ecaf07d47e71cf15
 (() => {
 // Room outlines are simple polygons in source-image pixels; no robot coordinates here.
 const EPS = 1e-6;
@@ -128,7 +128,7 @@ function roomLabelPoint(p){
 }
 
 
-const ROOM_BUILD = '04ef6b4110882c094c17';
+const ROOM_BUILD = '2799ecaf07d47e71cf15';
 const COLORS = ['#0072b2','#e69f00','#009e73','#cc79a7','#d55e00','#56b4e9','#7e67bc','#5c8b33'];
 const svg = name => document.createElementNS('http://www.w3.org/2000/svg', name);
 const uid = type => `${type}-${Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')}`;
@@ -252,6 +252,14 @@ class VacuumManagerRoomEditor extends HTMLElement {
           <image preserveAspectRatio="none"/><g id="footprint" pointer-events="none"/><g id="regions"/><g id="sketch" pointer-events="none"/>
         </svg>
         <p id="native-overlay-notice" class="muted" hidden></p>
+        <section id="witness-panel" aria-labelledby="witness-title" hidden>
+          <h2 id="witness-title">One-time first Divide</h2>
+          <div class="tools">
+            <button type="button" id="witness-mark">Mark detached piece and review cut</button>
+            <button type="button" id="witness-send" hidden>Confirm and send one Divide…</button>
+          </div>
+          <p id="witness-status" role="status" aria-live="polite"></p>
+        </section>
         <div id="robot-bottom">
           <section id="robot-review" aria-labelledby="robot-review-title" hidden>
             <h2 id="robot-review-title"></h2><p id="robot-review-detail"></p>
@@ -380,7 +388,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
         </dialog>
       </main>`;
     this.regions=[];this.newRooms=[];this.undo=[];this.points=[];this._mounted=false;
-    this.q('workspace-help').textContent='Start from the cached Roborock map, edit rooms in the draft, then assign Home Assistant Areas. Nothing changes on the robot.';
+    this.q('workspace-help').textContent='Start from the cached Roborock map, edit rooms in the draft, then assign Home Assistant Areas. Draft tools do not change the robot.';
     this._bindRobot();this._render();
   }
   q(id){return this.shadowRoot.getElementById(id);}
@@ -440,6 +448,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       this._showNativeLine=!this._showNativeLine;this._render();
       if(this._showNativeLine)this.q('map').scrollIntoView?.({block:'nearest'});
     };
+    this.q('witness-mark').onclick=()=>this._markWitness();
+    this.q('witness-send').onclick=()=>void this._sendWitness();
     this.q('robot-start').onclick=()=>void this._startRobotDraft();
     for(const id of ['divide','merge','assign_detached'])this.q(`robot-${id}`).onclick=()=>this._robotTool(id);
     this.q('robot-cancel').onclick=()=>this._cancelRobot();
@@ -489,6 +499,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(this._busy||this._loading)return;
     const retain=keep&&this.dirty, prior=this._data, fp=this._source;
     this._nativeStatus('native-check-status','');
+    this._witnessPreview=null;this._witnessReceipt=null;
     this.review=false;this._nativeReport=null;this._lanSession=null;this._lanRpc=null;this._divideTest=null;this._loading=true;this._setStatus('Loading the cached robot map…');this._render();
     const gen=this._generation=(this._generation||0)+1;
     let url;
@@ -572,7 +583,7 @@ class VacuumManagerRoomEditor extends HTMLElement {
       return;
     }
     if(!this.mode&&!this.review&&id&&id!==this.selected){
-      this.selected=id;this._render();
+      this._witnessPreview=null;this.selected=id;this._render();
     }
   }
   _robotMapClick(e){
@@ -582,7 +593,8 @@ class VacuumManagerRoomEditor extends HTMLElement {
       if(!this.points.length){this.points=[p];this._setStatus('Now mark the other end of the dividing line.');this._render();}
       else void this._proposeRobot('divide',{points:[this.points[0],p].map(v=>[v.x,v.y]),
         new_id:`zone-${Math.max(...this.regions.map(r=>internalNumber(r.id)))+1}`});
-    }else if(this.mode==='assign_detached')void this._proposeRobot('assign_detached',{point:[p.x,p.y]});
+    }else if(this.mode==='mark_witness')void this._previewWitness(p);
+    else if(this.mode==='assign_detached')void this._proposeRobot('assign_detached',{point:[p.x,p.y]});
     else this._robotPick(e.target.dataset?.region);
   }
   async _proposeRobot(kind,extra){
@@ -683,12 +695,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       const button=document.createElement('button');button.type='button';button.dataset.zoneId=zone.id;
       button.textContent=this._zoneCaption(zone,index);
       button.setAttribute('aria-pressed',String(zone.id===this.selected));
-      button.disabled=!ready||Boolean(review||this.review)||this.mode==='divide'||this.mode==='assign_detached'||this.mode==='merge'&&zone.id===this.selected;
+      button.disabled=!ready||Boolean(review||this.review)||this.mode==='divide'||this.mode==='assign_detached'||this.mode==='mark_witness'||this.mode==='merge'&&zone.id===this.selected;
       button.onclick=()=>{this._robotPick(zone.id);(this.assigning?this.q(`assign-${zone.id}`):this.q('robot-zones').children[index])?.focus();};list.append(button);
     }
     this.q('robot-zone-list').hidden=!this.regions.length;
     this.q('map').toggleAttribute('hidden',!this._size);
-    this.q('map').dataset.drawing=String(this.mode==='divide'||this.mode==='assign_detached');
+    this.q('map').dataset.drawing=String(this.mode==='divide'||this.mode==='assign_detached'||this.mode==='mark_witness');
     this._drawRobot();
   }
   _drawRobot(){
@@ -715,6 +727,12 @@ class VacuumManagerRoomEditor extends HTMLElement {
       el.dataset.region=r.id;rooms.append(el);
       const area=this._knownArea(r.area_id);
       this._label(polygons,area?`${i+1} · ${area.name}`:String(i+1),rooms,.04);
+    }
+    const witness=this._witnessPreview;
+    if(witness?.zone===this.selected&&this._canReviewWitness()&&!this.mode){
+      const piece=this._path(witness.review.piece,'#ffdf4d','.55',false);
+      piece.setAttribute('stroke-width','3');sketch.append(piece);
+      for(const line of witness.review.lines)sketch.append(this._mapLine(line,'#19242c',6,false),this._mapLine(line,'#38bdf8',3,true));
     }
     if(transfer){
       const piece=this._path(pending.piece,'#ffdf4d','.50',false);
@@ -1865,7 +1883,93 @@ class VacuumManagerRoomEditor extends HTMLElement {
     if(report.limited)problems.push('The simulation reached its search limit');
     this.q('native-blockers').textContent=problems.join('. ')+(problems.length?'.':'');
   }
-  _render(){this._renderNativeDiagnostics();this._renderRobot();this._renderAssignments();this._renderNative();}
+  _canReviewWitness(){
+    return this._robotReady()&&!this.dirty&&!this._data?.stale&&this._data?.revision>0&&
+      !this.assigning&&!this.review&&!this.pending&&!this._data?.native_witness_divide&&!this._witnessReceipt&&
+      Boolean(this._chosen());
+  }
+  _witnessRequest(action,fields){
+    return this._hass.callWS({type:'vacuum_manager/room_layout/native_witness_divide',action,build_id:ROOM_BUILD,
+      revision:this._data.revision,signature:this._data.signature,footprint:this._source.identity,...fields});
+  }
+  _markWitness(){
+    if(!this._canReviewWitness()||this.mode)return;
+    this._witnessPreview=null;
+    this.mode='mark_witness';
+    this._setStatus(`Click inside the detached floor piece that should belong to ${this._zoneCaption(this._chosen())}.`);
+    this._render();
+  }
+  async _previewWitness(p){
+    if(this.mode!=='mark_witness'||!this._canReviewWitness())return;
+    const zone=this.selected,point=[p.x,p.y];
+    this.mode=null;
+    this._setStatus('Reading the active robot map and checking the saved draft. No Divide is being sent.');
+    await this._perform(async()=>{
+      const review=await this._witnessRequest('preview',{zone,point});
+      return ()=>{
+        this._witnessPreview={review,zone,point};
+        this._setStatus('Review the yellow floor piece and the blue cut. Nothing was sent.');
+      };
+    });
+  }
+  async _sendWitness(){
+    const candidate=this._witnessPreview;
+    if(!candidate||candidate.zone!==this.selected||!this._canReviewWitness()||this.mode)return;
+    const {review,zone,point}=candidate;
+    const ends=review.endpoints_mm.map(p=>`(${p.join(', ')})`).join(' to ');
+    if(!window.confirm(`Change the Roborock map with ONE Divide?\n\n`+
+      `Draft ${review.draft_revision}: N${review.segment} → ${review.room_names.join(' / ')}\n`+
+      `Endpoints: ${ends} mm\nYellow piece must belong to ${review.marked_owner}.\n\n`+
+      'The robot must be docked. No retry, merge, or later step will run.'))return;
+    this._witnessPreview=null;
+    const running=this._witnessReceipt={state:'running'};
+    await this._perform(async()=>{
+      const result=await this._witnessRequest('send',{zone,point,stamp:review.stamp,confirmation:'SEND FIRST DIVIDE ONLY'});
+      return ()=>{
+        this._witnessReceipt=result.send_attempts===0?null:result;
+        if(result.send_attempts!==0)this._needsRefresh=true;
+        this._setStatus(result.send_attempts===0?'The LAN guard stopped before dispatch. Review again.':
+          'The single Divide attempt ended. Review its receipt below. No later step ran.',result.send_attempts===0);
+      };
+    });
+    if(this._witnessReceipt===running){this._witnessReceipt={state:'no_result'};this._render();}
+  }
+  _renderWitness(){
+    const candidate=this._witnessPreview;
+    const show=this._canReviewWitness()&&!this.mode;
+    const review=show&&candidate?.zone===this.selected?candidate.review:null;
+    const result=this._witnessReceipt||this._data?.native_witness_divide;
+    this.q('witness-panel').hidden=!this._hass?.user?.is_admin||!(result||this._data?.revision>0);
+    this.q('witness-mark').disabled=!show;
+    this.q('witness-send').disabled=!review;
+    this.q('witness-send').hidden=!review;
+    let text=review?`Draft ${review.draft_revision}, map flag ${review.map_flag}, V1 index ${review.map_index}: `+
+      `N${review.segment} → ${review.room_names.join(' / ')}. Endpoints ${review.endpoints_mm.map(p=>`(${p.join(', ')})`).join(' → ')} mm. `+
+      `The saved ${review.marked_owner} outline covers the entire yellow piece. `+
+      `${review.grid_only?'Cell-centre model; not an exact outline match. ':''}`+
+      `${review.detached_pieces} detached piece(s) modeled; firmware ownership is not yet verified.`:
+      'In the saved draft, select the room that should own the piece. Mark the piece and review the exact first cut before sending.';
+    if(result?.state==='running')text='Checking the docked robot, sending at most one Divide, and reading back the native map.';
+    else if(result?.state==='pending'||result?.state==='no_result')text='No completed first-Divide receipt. Reload to inspect any saved attempt and read Native Map Diagnostics. Do not resend an uncertain attempt.';
+    else if(result?.state==='complete'){
+      const read=result.readback||{},piece=read.marked_piece;
+      const states={verified:'First Divide verified on the native floor grid', split_observed:'Split observed, but not fully verified',
+        unchanged:'Fresh native map still unchanged', unexpected:'Unexpected native partition', map_changed:'Map identity changed',
+        footprint_changed:'Footprint changed', unavailable:'Fresh read-back not available'};
+      const pieceStates={verified:`whole marked piece belongs to ${piece?.expected_room} (N${piece?.segment})`,
+        wrong_output:`whole marked piece is on N${piece?.segment}, not the ${piece?.expected_room} output`,
+        split_or_unassigned:'marked piece did not stay whole', missing_or_unassigned:'marked piece is missing or partly unassigned',
+        ambiguous_output:'the whole piece was found, but the room mapping is ambiguous',
+        tentative_output:`the whole piece is on N${piece?.segment}; room ownership is tentative because the boundary differs`};
+      text=`N${result.segment}: ${result.send_attempts} LAN send attempt; RPC ${result.status}${result.retry_ack_seen?' (retry acknowledgment seen, not resent)':''}. `+
+        `${states[read.state]||'Read-back not verified'}. `+
+        (read.output_rooms?.length?`${read.room_mapping==='grid_equivalent'?'Read-back':'Tentative'} IDs: ${read.output_rooms.map(r=>`${r.name} N${r.segment}`).join(', ')}. `:'')+
+        (piece?`Piece check: ${pieceStates[piece.state]}. `:'Marked-piece ownership not verified. ')+
+        'No Merge or later Divide was sent. Published layout and historical receipt were not changed.';
+    }
+    this.q('witness-status').textContent=text;
+  }
+  _render(){this._renderNativeDiagnostics();this._renderRobot();this._renderAssignments();this._renderNative();this._renderWitness();}
 }
 
 if(!customElements.get('vacuum-manager-room-editor'))customElements.define('vacuum-manager-room-editor',VacuumManagerRoomEditor);
